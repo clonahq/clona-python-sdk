@@ -10,7 +10,7 @@ Built exclusively on the Python standard library (`urllib.request`, `dataclasses
 ## Installation
 
 ```bash
-pip install clona
+pip install "git+https://github.com/clonahq/clona-python-sdk"
 ```
 
 ## Quick Start
