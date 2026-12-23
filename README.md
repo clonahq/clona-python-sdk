@@ -23,7 +23,7 @@ assert client.healthz()["status"] == "ok"
 
 # Ephemeral sandbox with guaranteed teardown on exit (even on exception)
 with client.sandbox(
-    image="ubuntu24",
+    image="ubuntu",
     stack="checkout-pr-42",
     service="api",
     env={"DB_HOST": sandbox_ref("db")},
