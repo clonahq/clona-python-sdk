@@ -1,6 +1,6 @@
 # Clona Python SDK
 
-Zero-dependency Python 3.11+ SDK for orchestrating isolated Linux sandboxes, multi-service stacks, live snapshots, instant forks, GitHub Actions runner pools, and MCP tools via the Clona API.
+Zero-dependency Python 3.11+ SDK for orchestrating isolated Linux sandboxes, multi-service stacks, live snapshots, forks, and MCP tools via the Clona API.
 
 Built exclusively on the Python standard library (`urllib.request`, `dataclasses`, `json`, `secrets`, `tomllib`, `typing`) with full PEP 561 type annotations (`py.typed`).
 
@@ -47,7 +47,6 @@ with client.stack_from_toml("clona.toml", name="preview-42") as stack:
 - **Whole-Stack Cloning & `clona.toml`**: `load_stack_config`, `parse_stack_config`, `stack_up`, `list_stacks`, `snapshot_stack`, `fork_stack`, `destroy_stack`, `forked_stack`, `stack_from_toml`.
 - **Network & Secret Policies**: `create_network_policy`, `list_network_policies`, `delete_network_policy`, `create_secret_binding`, `list_secret_bindings`, `delete_secret_binding`.
 - **Snapshots & Images**: `list_snapshots`, `get_snapshot`, `delete_snapshot`, `list_images`, `register_image`.
-- **CI Runner Pools**: `list_runner_pools`, `create_runner_pool`, `set_runner_pool_warm_snapshot`, `delete_runner_pool`.
 - **MCP JSON-RPC 2.0**: `mcp_request`, `mcp_list_tools`, `mcp_call_tool`.
 - **Typed Models & Exceptions**: full dataclasses in `clona.models` and typed errors (`NotFoundError`, `InvalidArgumentError`, `UnauthenticatedError`, `PermissionDeniedError`, `ConflictError`, `QuotaExceededError`, `TimeoutError`, `UnavailableError`, `InternalError`, `TransportError`) in `clona.errors`.
 

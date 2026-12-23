@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -24,6 +25,10 @@ from clona import (  # noqa: E402
     load_stack_config,
     parse_stack_config,
 )
+
+# The folder of the starter templates to read: this repository holds none.
+TEMPLATES_VARIABLE = "CLONA_STACK_TEMPLATES"
+STARTER_TEMPLATES = {"clona-stack-app.toml.tmpl", "clona-stack-compose.toml.tmpl", "clona-stack-k8s.toml.tmpl"}
 
 SAMPLE_STACK_TOML = """
 [sandbox]
@@ -324,7 +329,8 @@ name = "bad-host"
         with self.assertRaises(InvalidArgumentError):
             load_stack_config("/nonexistent/clona.toml")
 
-    def test_interpolates_stack_and_dns_vars_in_command_and_parses_cli_templates(self) -> None:
+    def test_command_interpolation(self) -> None:
+        """The stack's name and a service's DNS name replace their placeholders in the command of each replica."""
         raw = """
 [stack]
 name = "k8s-dev"
@@ -348,23 +354,20 @@ command = "echo 'joined https://${dns.control-plane}:6443 in ${stack}'"
             "echo 'joined https://control-plane.pr-77.internal:6443 in pr-77'",
         )
 
-        # Verify parity against every starter stack template shipped in bin/clona/templates/.
-        templates_dir = Path(__file__).resolve().parents[3] / "bin" / "clona" / "templates"
-        for tmpl_name in (
-            "clona-stack-app.toml.tmpl",
-            "clona-stack-k8s.toml.tmpl",
-            "clona-stack-compose.toml.tmpl",
-        ):
-            tmpl_path = templates_dir / tmpl_name
-            if not tmpl_path.is_file():
-                continue
-            raw_tmpl = tmpl_path.read_text(encoding="utf-8")
-            resolved = parse_stack_config(raw_tmpl).resolve(stack_name="demo")
-            self.assertEqual(resolved.stack_name, "demo")
-            for svc in resolved.services:
-                if svc.command is not None:
-                    self.assertNotIn("${dns.", svc.command)
-                    self.assertNotIn("${stack}", svc.command)
+    @unittest.skipUnless(TEMPLATES_VARIABLE in os.environ, f"{TEMPLATES_VARIABLE} is not set: no starter template to read")
+    def test_starter_templates(self) -> None:
+        """Each starter stack template resolves, with no placeholder left in a command."""
+        templates = {path.name: path for path in Path(os.environ[TEMPLATES_VARIABLE]).glob("clona-stack-*.toml.tmpl")}
+        self.assertEqual(STARTER_TEMPLATES - templates.keys(), set())
+
+        for name, path in sorted(templates.items()):
+            with self.subTest(template=name):
+                resolved = parse_stack_config(path.read_text(encoding="utf-8")).resolve(stack_name="demo")
+
+                self.assertEqual(resolved.stack_name, "demo")
+                for service in resolved.services:
+                    self.assertNotIn("${dns.", service.command or "")
+                    self.assertNotIn("${stack}", service.command or "")
 
     def test_stack_from_toml_boots_in_waves_runs_commands_and_destroys_on_exit(self) -> None:
         server = _MockStackControlServer()
