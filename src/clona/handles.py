@@ -1,4 +1,4 @@
-"""Leak-free RAII context-manager handles for ephemeral sandboxes and forked stacks."""
+"""Context managers that destroy a sandbox or a stack when their block ends."""
 
 from __future__ import annotations
 
@@ -10,14 +10,18 @@ from typing import TYPE_CHECKING
 from clona.errors import NotFoundError
 from clona.models import (
     ExecResult,
+    ExtendResult,
     ForkResult,
+    ProcessListResult,
     ResizeResult,
+    ResumeResult,
     Sandbox,
     Snapshot,
     StackDestroyResult,
     StackForkResult,
     StackForkService,
     StackSnapshot,
+    StopResult,
 )
 
 if TYPE_CHECKING:
@@ -26,7 +30,10 @@ if TYPE_CHECKING:
 
 
 class SandboxHandle:
-    """Context manager that owns one sandbox and destroys it unconditionally on exit."""
+    """Context manager that destroys its sandbox when the block ends, even on an exception.
+
+    A destroy that fails raises its error, unless the block already raised one.
+    """
 
     def __init__(self, client: ClonaClient, sandbox: Sandbox) -> None:
         self._client = client
@@ -45,20 +52,50 @@ class SandboxHandle:
     def status(self) -> str:
         return self._sandbox.status
 
+    @property
+    def arch(self) -> str | None:
+        return self._sandbox.arch
+
+    @property
+    def cpu_features(self) -> tuple[str, ...]:
+        return self._sandbox.cpu_features
+
     def refresh(self, *, include_placement: bool = False) -> Sandbox:
-        """Reloads sandbox status from the control plane."""
+        """Reloads sandbox status from the Clona API."""
         self._sandbox = self._client.get_sandbox(
             self._sandbox.sandbox_id,
             include_placement=include_placement,
         )
         return self._sandbox
 
-    def exec(self, command: str, *, timeout_secs: int | None = None) -> ExecResult:
+    def exec(
+        self,
+        command: str,
+        *,
+        timeout_secs: int | None = None,
+        detach: bool = False,
+        log_file: str | None = None,
+    ) -> ExecResult:
         """Executes ``command`` inside this sandbox."""
         return self._client.exec_sandbox(
             self._sandbox.sandbox_id,
             command,
             timeout_secs=timeout_secs,
+            detach=detach,
+            log_file=log_file,
+        )
+
+    def ps(
+        self,
+        *,
+        sort: str = "pid",
+        limit: int | None = None,
+    ) -> ProcessListResult:
+        """Lists live processes inside this sandbox."""
+        return self._client.ps(
+            self._sandbox.sandbox_id,
+            sort=sort,
+            limit=limit,
         )
 
     def screenshot(
@@ -80,7 +117,7 @@ class SandboxHandle:
         *,
         reason: str | None = None,
     ) -> ResizeResult:
-        """Requests a live vertical resize of this sandbox to ``target_size``."""
+        """Requests a resize of this sandbox to ``target_size``, as ``ClonaClient.resize_sandbox`` does."""
         return self._client.resize_sandbox(
             self._sandbox.sandbox_id,
             target_size,
@@ -88,20 +125,63 @@ class SandboxHandle:
         )
 
     def snapshot(self, *, label: str | None = None) -> Snapshot:
-        """Captures a durable snapshot of this sandbox."""
+        """Captures a snapshot of this sandbox."""
         return self._client.snapshot_sandbox(self._sandbox.sandbox_id, label=label)
 
     def fork(
         self,
         *,
+        snapshot_id: str | None = None,
         count: int | None = None,
         extra_hosts: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
     ) -> ForkResult:
-        """Forks one or more independent sandboxes from this sandbox."""
+        """Forks one or more independent sandboxes from this sandbox; see :meth:`ClonaClient.fork_sandbox`."""
         return self._client.fork_sandbox(
             self._sandbox.sandbox_id,
+            snapshot_id=snapshot_id,
             count=count,
             extra_hosts=extra_hosts,
+            labels=labels,
+            auto_stop_ttl_secs=auto_stop_ttl_secs,
+            no_auto_stop=no_auto_stop,
+        )
+
+    def stop(self) -> StopResult:
+        """Stops this sandbox to a snapshot; :meth:`resume` restarts it under the same id."""
+        return self._client.stop_sandbox(self._sandbox.sandbox_id)
+
+    def resume(
+        self,
+        *,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
+    ) -> ResumeResult:
+        """Resumes this sandbox in place, keeping its auto-stop TTL unless one is given."""
+        return self._client.resume_sandbox(
+            self._sandbox.sandbox_id,
+            auto_stop_ttl_secs=auto_stop_ttl_secs,
+            no_auto_stop=no_auto_stop,
+        )
+
+    def extend(
+        self,
+        *,
+        hours: int | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
+    ) -> ExtendResult:
+        """Sets this sandbox's auto-stop TTL to ``hours`` or ``auto_stop_ttl_secs``, or turns auto-stop off.
+
+        The TTL counts from now on a running sandbox, from the next resume on a stopped one.
+        """
+        return self._client.extend_sandbox(
+            self._sandbox.sandbox_id,
+            hours=hours,
+            auto_stop_ttl_secs=auto_stop_ttl_secs,
+            no_auto_stop=no_auto_stop,
         )
 
     def destroy(self) -> bool:
@@ -131,7 +211,10 @@ class SandboxHandle:
 
 
 class ManagedStackHandle:
-    """Context manager that owns a declarative stack booted from ``clona.toml``."""
+    """Context manager that destroys a stack booted from ``clona.toml`` when the block ends, even on an exception.
+
+    A destroy that fails raises its error, unless the block already raised one.
+    """
 
     def __init__(self, client: ClonaClient, result: StackUpResult) -> None:
         self._client = client
@@ -164,10 +247,29 @@ class ManagedStackHandle:
         command: str,
         *,
         timeout_secs: int | None = None,
+        detach: bool = False,
+        log_file: str | None = None,
     ) -> ExecResult:
         """Executes ``command`` inside ``service``."""
         sbx = self.sandbox(service)
-        return self._client.exec_sandbox(sbx.sandbox_id, command, timeout_secs=timeout_secs)
+        return self._client.exec_sandbox(
+            sbx.sandbox_id,
+            command,
+            timeout_secs=timeout_secs,
+            detach=detach,
+            log_file=log_file,
+        )
+
+    def ps(
+        self,
+        service: str,
+        *,
+        sort: str = "pid",
+        limit: int | None = None,
+    ) -> ProcessListResult:
+        """Lists live processes inside ``service``."""
+        sbx = self.sandbox(service)
+        return self._client.ps(sbx.sandbox_id, sort=sort, limit=limit)
 
     def screenshot(
         self,
@@ -215,7 +317,10 @@ class ManagedStackHandle:
 
 
 class StackHandle:
-    """Context manager that owns a forked stack and destroys it unconditionally on exit."""
+    """Context manager that destroys a forked stack when the block ends, even on an exception.
+
+    A destroy that fails raises its error, unless the block already raised one.
+    """
 
     def __init__(self, client: ClonaClient, fork_result: StackForkResult) -> None:
         self._client = client

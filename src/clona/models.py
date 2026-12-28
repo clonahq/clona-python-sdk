@@ -1,12 +1,12 @@
-"""Typed immutable response models for the Clona control-plane API."""
+"""Typed immutable response models for the Clona API."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
-from clona.errors import TransportError
+from clona.errors import InvalidArgumentError, TransportError
 
 T = TypeVar("T")
 
@@ -43,6 +43,23 @@ def _optional_int(data: Mapping[str, Any], key: str) -> int | None:
     return val
 
 
+def _require_float(data: Mapping[str, Any], key: str) -> float:
+    val = data.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TransportError(f"missing or invalid float field: {key}", code="transport")
+    return float(val)
+
+
+def _optional_bool(data: Mapping[str, Any], key: str) -> bool | None:
+    val = data.get(key)
+    if val is None:
+        return None
+
+    if not isinstance(val, bool):
+        raise TransportError(f"invalid optional bool field: {key}", code="transport")
+    return val
+
+
 def _require_bool(data: Mapping[str, Any], key: str) -> bool:
     val = data.get(key)
     if not isinstance(val, bool):
@@ -71,13 +88,16 @@ class WireError:
     code: str
     message: str
     retryable: bool
+    details: Mapping[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WireError:
+        details = data.get("details")
         return cls(
             code=_require_str(data, "code"),
             message=_require_str(data, "message"),
             retryable=bool(data.get("retryable", False)),
+            details=details if isinstance(details, Mapping) else None,
         )
 
 
@@ -105,12 +125,91 @@ def _optional_str_map(data: Mapping[str, Any], key: str) -> dict[str, str]:
     return out
 
 
-VALID_VM_SIZES = frozenset({"s", "m", "l", "xl"})
+def _optional_str_tuple(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
+    if data.get(key) is None:
+        return ()
+    val = _require_list(data, key)
+    if not all(isinstance(item, str) for item in val):
+        raise TransportError(f"invalid entry in string list field: {key}", code="transport")
+    return tuple(val)
+
+
+def check_cpu_features(raw: Any, *, field_name: str = "cpu_features") -> tuple[str, ...]:
+    """Checks a list of CPU feature names; the API decides which names an architecture has."""
+    is_list = isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray))
+    if not is_list or not all(isinstance(name, str) for name in raw):
+        raise InvalidArgumentError(
+            f"invalid {field_name} {raw!r}; expected a list of names",
+            code="invalid_argument",
+        )
+    return tuple(raw)
+
+
+VM_SIZE_ORDER: tuple[str, ...] = (
+    "s",
+    "m",
+    "l",
+    "xl",
+    "s-hm",
+    "m-hm",
+    "l-hm",
+    "xl-hm",
+    "s-hc",
+    "m-hc",
+    "l-hc",
+    "xl-hc",
+)
+
+VALID_VM_SIZES = frozenset(VM_SIZE_ORDER)
+
+CanonicalCpuArch = Literal["x86_64", "aarch64"]
+CpuArch = Literal["x86_64", "aarch64", "amd64", "arm64"]
+
+CANONICAL_CPU_ARCHES: tuple[CanonicalCpuArch, ...] = ("x86_64", "aarch64")
+
+_CPU_ARCH_ALIASES: dict[str, CanonicalCpuArch] = {
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+    "aarch64": "aarch64",
+    "arm64": "aarch64",
+}
+
+
+def normalize_cpu_arch(arch: str, *, field_name: str = "arch") -> CanonicalCpuArch:
+    """Normalizes and validates a CPU architecture token to ``x86_64`` or ``aarch64``."""
+    if not isinstance(arch, str):
+        raise InvalidArgumentError(
+            f"invalid {field_name} {arch!r}; expected one of x86_64, aarch64, amd64, arm64",
+            code="invalid_argument",
+        )
+
+    cleaned = arch.strip().lower()
+    canonical = _CPU_ARCH_ALIASES.get(cleaned)
+
+    if canonical is None:
+        raise InvalidArgumentError(
+            f"invalid {field_name} {arch!r}; expected one of x86_64, aarch64, amd64, arm64",
+            code="invalid_argument",
+        )
+
+    return canonical
+
+
+def normalize_vm_size(size: str, *, field_name: str = "size") -> str:
+    """Normalizes and validates a canonical VM size token against ``VALID_VM_SIZES``."""
+    cleaned = size.strip().lower()
+    if cleaned not in VALID_VM_SIZES:
+        expected = ", ".join(VM_SIZE_ORDER)
+        raise InvalidArgumentError(
+            f"invalid {field_name} {size!r}; expected one of {expected}",
+            code="invalid_argument",
+        )
+    return cleaned
 
 
 @dataclass(frozen=True, slots=True)
 class AutoResizePolicy:
-    """Automatic vertical scaling policy attached to a sandbox."""
+    """Auto-resize policy of a sandbox. Auto-resize is not available yet: a sandbox keeps its size, even with ``enabled``."""
 
     enabled: bool
     max_size: str
@@ -142,11 +241,26 @@ class AutoResizePolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class StopFailure:
+    """A stop that could not save its sandbox, which keeps running. Only ``get_sandbox`` reports it, for
+    a limited time.
+
+    ``at_secs`` is the time of the last failure for ``save_failed``.
+    """
+
+    code: str
+    at_secs: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StopFailure:
+        return cls(code=_require_str(data, "code"), at_secs=_require_int(data, "at_secs"))
+
+
+@dataclass(frozen=True, slots=True)
 class Sandbox:
     """Status and placement metadata for a sandbox."""
 
     sandbox_id: str
-    tenant_id: str
     status: str
     host_id: str | None = None
     snapshot_id: str | None = None
@@ -162,14 +276,21 @@ class Sandbox:
     boot_mode: str | None = None
     cold_start_reason: str | None = None
     failure_reason: str | None = None
+    auto_stop_ttl_secs: int | None = None
+    auto_stop_at_secs: int | None = None
+    auto_stop_remaining_secs: int | None = None
+    stop_snapshot_id: str | None = None
+    arch: str | None = None
+    last_stop_failure: StopFailure | None = None
+    cpu_features: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Sandbox:
         raw_ar = data.get("auto_resize")
         auto_resize = AutoResizePolicy.from_dict(raw_ar) if isinstance(raw_ar, Mapping) else None
+        failure = data.get("last_stop_failure")
         return cls(
             sandbox_id=_require_str(data, "sandbox_id"),
-            tenant_id=_require_str(data, "tenant_id"),
             status=_require_str(data, "status"),
             host_id=_optional_str(data, "host_id"),
             snapshot_id=_optional_str(data, "snapshot_id"),
@@ -185,12 +306,94 @@ class Sandbox:
             boot_mode=_optional_str(data, "boot_mode"),
             cold_start_reason=_optional_str(data, "cold_start_reason"),
             failure_reason=_optional_str(data, "failure_reason"),
+            auto_stop_ttl_secs=_optional_int(data, "auto_stop_ttl_secs"),
+            auto_stop_at_secs=_optional_int(data, "auto_stop_at_secs"),
+            auto_stop_remaining_secs=_optional_int(data, "auto_stop_remaining_secs"),
+            stop_snapshot_id=_optional_str(data, "stop_snapshot_id"),
+            arch=_optional_str(data, "arch"),
+            last_stop_failure=(
+                StopFailure.from_dict(failure) if isinstance(failure, Mapping) else None
+            ),
+            cpu_features=_optional_str_tuple(data, "cpu_features"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StopResult:
+    """Outcome of stopping a sandbox to a resumable snapshot (``POST /v1/sandboxes/{id}/stop``)."""
+
+    sandbox_id: str
+    status: str
+    stop_snapshot_id: str | None = None
+    auto_stop_ttl_secs: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StopResult:
+        return cls(
+            sandbox_id=_require_str(data, "sandbox_id"),
+            status=_require_str(data, "status"),
+            stop_snapshot_id=_optional_str(data, "stop_snapshot_id"),
+            auto_stop_ttl_secs=_optional_int(data, "auto_stop_ttl_secs"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeResult:
+    """Outcome of resuming a sandbox in place (``POST /v1/sandboxes/{id}/resume``)."""
+
+    sandbox_id: str
+    status: str
+    paused: bool
+    host_id: str | None = None
+    stop_snapshot_id: str | None = None
+    auto_stop_ttl_secs: int | None = None
+    auto_stop_at_secs: int | None = None
+    auto_stop_remaining_secs: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ResumeResult:
+        return cls(
+            sandbox_id=_require_str(data, "sandbox_id"),
+            status=_require_str(data, "status"),
+            paused=_require_bool(data, "paused"),
+            host_id=_optional_str(data, "host_id"),
+            stop_snapshot_id=_optional_str(data, "stop_snapshot_id"),
+            auto_stop_ttl_secs=_optional_int(data, "auto_stop_ttl_secs"),
+            auto_stop_at_secs=_optional_int(data, "auto_stop_at_secs"),
+            auto_stop_remaining_secs=_optional_int(data, "auto_stop_remaining_secs"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExtendResult:
+    """Auto-stop deadline of a sandbox after ``PATCH /v1/sandboxes/{id}``."""
+
+    sandbox_id: str
+    status: str
+    auto_stop_ttl_secs: int | None = None
+    auto_stop_at_secs: int | None = None
+    auto_stop_remaining_secs: int | None = None
+    expires_at_secs: int | None = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExtendResult:
+        return cls(
+            sandbox_id=_require_str(data, "sandbox_id"),
+            status=_require_str(data, "status"),
+            auto_stop_ttl_secs=_optional_int(data, "auto_stop_ttl_secs"),
+            auto_stop_at_secs=_optional_int(data, "auto_stop_at_secs"),
+            auto_stop_remaining_secs=_optional_int(data, "auto_stop_remaining_secs"),
+            expires_at_secs=_optional_int(data, "expires_at_secs"),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class ResizeResult:
-    """Outcome of a live vertical resize request (``POST /v1/sandboxes/{id}/resize``)."""
+    """Outcome of a resize request (``POST /v1/sandboxes/{id}/resize``).
+
+    ``status`` is ``applied``, ``deferred`` (the host has no room for the memory now) or ``capped`` (above the
+    ``max_size`` of the sandbox's own auto-resize policy). With the last two the sandbox keeps its size.
+    """
 
     sandbox_id: str
     current_size: str
@@ -213,10 +416,9 @@ class ResizeResult:
 
 @dataclass(frozen=True, slots=True)
 class SandboxEvent:
-    """Tenant-scoped operational or billing lifecycle event (``GET /v1/events``)."""
+    """Operational or billing lifecycle event (``GET /v1/events``)."""
 
     event_id: str
-    tenant_id: str
     sandbox_id: str
     kind: str
     payload: dict[str, Any]
@@ -228,7 +430,6 @@ class SandboxEvent:
         payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
         return cls(
             event_id=_require_str(data, "event_id"),
-            tenant_id=_require_str(data, "tenant_id"),
             sandbox_id=_require_str(data, "sandbox_id"),
             kind=_require_str(data, "kind"),
             payload=payload,
@@ -290,13 +491,28 @@ class SecretBindingRule:
 
 @dataclass(frozen=True, slots=True)
 class ExecResult:
-    """Captured result of executing one command inside a sandbox."""
+    """Captured result of executing one command inside a sandbox.
+
+    ``timed_out`` is ``True`` when the command was ended because the ``timeout_secs`` of its ``exec`` passed. A request
+    that gets no answer in time raises an error instead.
+
+    ``stdout_truncated`` and ``stderr_truncated`` are ``True`` when that stream passed the size limit and part of it was
+    dropped. The string then holds the beginning of the output, a marker line and a later part, which is not always the
+    end, so do not parse it as whole. To read all of it, write the output to a file and read it in parts, or copy it out,
+    while the sandbox exists. An API that does not send these fields leaves them ``False``, for a cut stream too.
+    """
 
     sandbox_id: str
     exit_code: int
     stdout: str
     stderr: str
     duration_ms: int
+    detached: bool = False
+    pid: int | None = None
+    log_path: str | None = None
+    timed_out: bool = False
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExecResult:
@@ -306,30 +522,94 @@ class ExecResult:
             stdout=_require_str(data, "stdout"),
             stderr=_require_str(data, "stderr"),
             duration_ms=_require_int(data, "duration_ms"),
+            detached=_optional_bool(data, "detached") or False,
+            pid=_optional_int(data, "pid"),
+            log_path=_optional_str(data, "log_path"),
+            timed_out=_optional_bool(data, "timed_out") or False,
+            stdout_truncated=_optional_bool(data, "stdout_truncated") or False,
+            stderr_truncated=_optional_bool(data, "stderr_truncated") or False,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxProcess:
+    """One live process running inside a sandbox."""
+
+    pid: int
+    ppid: int
+    user: str
+    state: str
+    cpu_percent: float
+    cpu_time_ms: int
+    memory_rss_kib: int
+    memory_percent: float
+    started_at_secs: int
+    command: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SandboxProcess:
+        return cls(
+            pid=_require_int(data, "pid"),
+            ppid=_require_int(data, "ppid"),
+            user=_require_str(data, "user"),
+            state=_require_str(data, "state"),
+            cpu_percent=_require_float(data, "cpu_percent"),
+            cpu_time_ms=_require_int(data, "cpu_time_ms"),
+            memory_rss_kib=_require_int(data, "memory_rss_kib"),
+            memory_percent=_require_float(data, "memory_percent"),
+            started_at_secs=_require_int(data, "started_at_secs"),
+            command=_require_str(data, "command"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessListResult:
+    """Live process snapshot for a running sandbox."""
+
+    sandbox_id: str
+    total_memory_kib: int
+    uptime_secs: int
+    processes: tuple[SandboxProcess, ...]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ProcessListResult:
+        raw_procs = _require_list(data, "processes")
+        processes: list[SandboxProcess] = []
+        for item in raw_procs:
+            if not isinstance(item, Mapping):
+                raise TransportError("invalid process entry in processes list", code="transport")
+            processes.append(SandboxProcess.from_dict(item))
+        return cls(
+            sandbox_id=_require_str(data, "sandbox_id"),
+            total_memory_kib=_require_int(data, "total_memory_kib"),
+            uptime_secs=_require_int(data, "uptime_secs"),
+            processes=tuple(processes),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
-    """Metadata summary for a durable sandbox snapshot."""
+    """Metadata summary for a sandbox snapshot."""
 
     snapshot_id: str
-    tenant_id: str
     source_sandbox_id: str
     created_at_secs: int
     label: str | None = None
     image: str | None = None
+    size: str | None = None
+    arch: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Snapshot:
         source_sbx = _optional_str(data, "source_sandbox_id") or _require_str(data, "sandbox_id")
         return cls(
             snapshot_id=_require_str(data, "snapshot_id"),
-            tenant_id=_require_str(data, "tenant_id"),
             source_sandbox_id=source_sbx,
             created_at_secs=_require_int(data, "created_at_secs"),
             label=_optional_str(data, "label"),
             image=_optional_str(data, "image"),
+            size=_optional_str(data, "size"),
+            arch=_optional_str(data, "arch"),
         )
 
 
@@ -360,6 +640,7 @@ class Image:
     rootfs_path: str
     created_at_secs: int
     digest: str | None = None
+    arch: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Image:
@@ -369,6 +650,7 @@ class Image:
             rootfs_path=_require_str(data, "rootfs_path"),
             created_at_secs=_require_int(data, "created_at_secs"),
             digest=_optional_str(data, "digest"),
+            arch=_optional_str(data, "arch"),
         )
 
 
@@ -502,25 +784,43 @@ class RunnerPool:
     """Configuration summary for a GitHub Actions JIT runner pool."""
 
     pool_name: str
-    tenant_id: str
     repo: str
     labels: tuple[str, ...]
     image: str
     max_concurrency: int
     snapshot_id: str | None = None
+    size: str | None = None
+    vcpus: int | None = None
+    memory_mib: int | None = None
+    #: From ``list_runner_pools``: why the pool can start no runner from its snapshot.
+    not_starting_reason: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunnerPool:
         raw_labels = _require_list(data, "labels")
         return cls(
             pool_name=_require_str(data, "pool_name"),
-            tenant_id=_require_str(data, "tenant_id"),
             repo=_require_str(data, "repo"),
             labels=tuple(str(item) for item in raw_labels),
             image=_require_str(data, "image"),
             max_concurrency=_require_int(data, "max_concurrency"),
             snapshot_id=_optional_str(data, "snapshot_id"),
+            size=_optional_str(data, "size"),
+            vcpus=_optional_int(data, "vcpus"),
+            memory_mib=_optional_int(data, "memory_mib"),
+            not_starting_reason=_optional_str(data, "not_starting_reason"),
         )
+
+    @classmethod
+    def list_from_dict(cls, data: Mapping[str, Any]) -> list[RunnerPool]:
+        raw = data.get("pools")
+        if not isinstance(raw, list):
+            raise TransportError("missing pools list", code="transport")
+        reasons = _optional_str_map(data, "not_starting_reasons")
+        return [
+            cls.from_dict({**item, "not_starting_reason": reasons.get(str(item.get("pool_name")))})
+            for item in raw
+        ]
 
 
 @dataclass(frozen=True, slots=True)

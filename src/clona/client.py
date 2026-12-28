@@ -1,10 +1,16 @@
-"""Zero-dependency HTTP client for the Clona control-plane REST and MCP APIs."""
+"""Zero-dependency HTTP client for the Clona REST and MCP APIs."""
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import http.client
+import ipaddress
 import json
 import os
+import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -16,33 +22,44 @@ from typing import Any
 
 from clona.errors import (
     ClonaError,
+    ConflictError,
+    InternalError,
     InvalidArgumentError,
     NotFoundError,
     TimeoutError as ClonaTimeoutError,
     TransportError,
+    UnavailableError,
     error_from_wire,
 )
 from clona.handles import ManagedStackHandle, SandboxHandle, StackHandle
 from clona.models import (
-    VALID_VM_SIZES,
     AutoResizePolicy,
+    CpuArch,
     Envelope,
     ExecResult,
+    ExtendResult,
     ForkResult,
     Image,
     McpTool,
     NetworkPolicyRule,
+    ProcessListResult,
     ResizeResult,
+    ResumeResult,
     RunnerPool,
     Sandbox,
     SandboxEvent,
+    SandboxProcess,
     SecretBindingRule,
     Snapshot,
     StackDestroyResult,
     StackForkResult,
     StackSnapshot,
     StackSummary,
+    StopResult,
     WireError,
+    check_cpu_features,
+    normalize_cpu_arch,
+    normalize_vm_size,
     parse_bool_field,
 )
 from clona.stack_config import (
@@ -53,11 +70,57 @@ from clona.stack_config import (
     load_stack_config,
 )
 
-TENANT_HEADER = "x-clona-tenant-id"
+DEFAULT_ENDPOINT = "https://api.clonahq.com"
 TRACEPARENT_HEADER = "traceparent"
+ENV_CLONA_API_KEY = "CLONA_API_KEY"
+ENV_CLONA_ENDPOINT = "CLONA_ENDPOINT"
+_ENV_CLONA_TOKEN = "CLONA_TOKEN"
 ENV_CLONA_STACK = "CLONA_STACK"
 ENV_CLONA_SERVICE = "CLONA_SERVICE"
+_BOOT_ID_LABEL = "clona.boot.id"
+_MAX_LIST_LIMIT = 500
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+DEFAULT_EXEC_TIMEOUT_SECS = 60
+MIN_EXEC_TIMEOUT_SECS = 1
+MAX_EXEC_TIMEOUT_SECS = 1_800
+EXEC_HTTP_TIMEOUT_GRACE_SECS = 60
+MAX_EXEC_LOG_PATH_BYTES = 4_096
+MAX_PROCESS_LIST_LIMIT = 512
+VALID_PS_SORT_KEYS = frozenset({"pid", "cpu", "mem"})
+MIN_AUTO_STOP_TTL_SECS = 60
+MAX_AUTO_STOP_TTL_SECS = 2_592_000
+MAX_EXTEND_HOURS = MAX_AUTO_STOP_TTL_SECS // 3_600
+# An endpoint every request path can follow: a host, then maybe a port and a path. No user, query or fragment.
+_ENDPOINT = re.compile(
+    r"https?://(?:\[(?P<ipv6>[0-9a-f:.]+(?:%[\w.-]+)?)\]|(?:[\w-]{1,63}\.)*[\w-]{1,63}\.?)(?::(?P<port>[0-9]{1,5}))?(?:/[!\"$->@-~]*)?",
+    re.ASCII | re.IGNORECASE,
+)
+# The paths whose POST starts sandboxes, and those that name one.
+_START_PATH = re.compile(r"/v1/(sandboxes|sandboxes/restore|(sandboxes|stacks)/[^/]+/fork)")
+_SANDBOX_PATH = re.compile(r"/v1/sandboxes/(?P<sandbox_id>[^/?]+)")
+
+
+def _set_auto_stop_ttl(body: dict[str, Any], auto_stop_ttl_secs: int | None, no_auto_stop: bool) -> None:
+    """Writes ``auto_stop_ttl_secs`` into ``body``: the TTL, JSON ``null`` for ``no_auto_stop``, nothing for neither."""
+    if no_auto_stop:
+        if auto_stop_ttl_secs is not None:
+            raise InvalidArgumentError(
+                "pass either auto_stop_ttl_secs or no_auto_stop, not both",
+                code="invalid_argument",
+            )
+        body["auto_stop_ttl_secs"] = None
+        return
+    if auto_stop_ttl_secs is None:
+        return
+    if not isinstance(auto_stop_ttl_secs, int) or not (
+        MIN_AUTO_STOP_TTL_SECS <= auto_stop_ttl_secs <= MAX_AUTO_STOP_TTL_SECS
+    ):
+        raise InvalidArgumentError(
+            f"auto_stop_ttl_secs must be an integer between {MIN_AUTO_STOP_TTL_SECS} "
+            f"and {MAX_AUTO_STOP_TTL_SECS}",
+            code="invalid_argument",
+        )
+    body["auto_stop_ttl_secs"] = auto_stop_ttl_secs
 
 
 def _mkdir_owner_only(directory: Path) -> None:
@@ -93,14 +156,77 @@ def _write_owner_only_file(path: Path, data: bytes) -> None:
         handle.write(data)
 
 
-def _normalize_vm_size(size: str) -> str:
-    cleaned = size.strip().lower()
-    if cleaned not in VALID_VM_SIZES:
+def _validate_exec_log_path(log_file: str) -> None:
+    if (
+        not isinstance(log_file, str)
+        or not log_file
+        or not log_file.startswith("/")
+        or log_file.endswith("/")
+        or len(log_file.encode("utf-8")) > MAX_EXEC_LOG_PATH_BYTES
+        or any(b < 0x20 or b == 0x7F for b in log_file.encode("utf-8"))
+    ):
         raise InvalidArgumentError(
-            f"invalid VM size {size!r}; expected one of s, m, l, xl",
+            "log_file must be a normalized absolute path inside the sandbox",
+            code="invalid_argument",
+        )
+    if any(seg in ("", ".", "..") for seg in log_file.split("/")[1:]):
+        raise InvalidArgumentError(
+            "log_file must not contain empty, '.', or '..' path segments",
+            code="invalid_argument",
+        )
+    if log_file != "/dev/null" and (
+        log_file in ("/proc", "/sys", "/dev")
+        or log_file.startswith(("/proc/", "/sys/", "/dev/"))
+    ):
+        raise InvalidArgumentError(
+            "log_file must not target /proc, /sys, or /dev (except /dev/null)",
+            code="invalid_argument",
+        )
+
+
+def _normalize_ps_sort(sort: str) -> str:
+    if not isinstance(sort, str):
+        raise InvalidArgumentError(
+            f"invalid sort key {sort!r}; expected one of pid, cpu, mem",
+            code="invalid_argument",
+        )
+    cleaned = sort.strip().lower()
+    if cleaned not in VALID_PS_SORT_KEYS:
+        raise InvalidArgumentError(
+            f"invalid sort key {sort!r}; expected one of pid, cpu, mem",
             code="invalid_argument",
         )
     return cleaned
+
+
+def _sort_and_limit_processes(
+    processes: tuple[SandboxProcess, ...],
+    sort: str,
+    limit: int | None,
+) -> tuple[SandboxProcess, ...]:
+    if sort == "pid":
+        ordered = sorted(processes, key=lambda p: p.pid)
+    elif sort == "cpu":
+        ordered = sorted(processes, key=lambda p: (-p.cpu_percent, p.pid))
+    else:
+        ordered = sorted(processes, key=lambda p: (-p.memory_rss_kib, p.pid))
+    if limit is not None:
+        ordered = ordered[:limit]
+    return tuple(ordered)
+
+
+def _is_endpoint(url: str) -> bool:
+    """Whether ``url`` has the form of ``_ENDPOINT``, with a valid address in its brackets and a valid port, if any."""
+    parts = _ENDPOINT.fullmatch(url)
+    if parts is None:
+        return False
+    if parts["ipv6"] is not None:
+        try:
+            ipaddress.IPv6Address(parts["ipv6"])
+        except ValueError:
+            return False
+    port = parts["port"]
+    return port is None or 1 <= int(port) <= 65535
 
 
 def generate_traceparent() -> str:
@@ -151,29 +277,39 @@ class _AuthSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class ClonaClient:
-    """Synchronous stdlib-only client for the Clona control-plane API."""
+    """Synchronous stdlib-only client for the Clona API, keyed by ``CLONA_API_KEY`` and bound to ``DEFAULT_ENDPOINT`` by default."""
 
     def __init__(
         self,
-        endpoint: str,
-        tenant: str | None = None,
+        api_key: str | None = None,
         *,
-        token: str | None = None,
+        endpoint: str | None = None,
         timeout_secs: float = 60.0,
         traceparent: str | None = None,
     ) -> None:
-        cleaned = endpoint.strip().rstrip("/")
+        resolved_endpoint = endpoint
+        if resolved_endpoint is None:
+            resolved_endpoint = os.environ.get(ENV_CLONA_ENDPOINT) or DEFAULT_ENDPOINT
+
+        cleaned = resolved_endpoint.strip().rstrip("/")
         if not cleaned:
             raise InvalidArgumentError("endpoint must not be empty", code="invalid_argument")
+        if not _is_endpoint(cleaned):
+            raise InvalidArgumentError(f"endpoint must be a URL such as {DEFAULT_ENDPOINT}", code="invalid_argument")
+
         if timeout_secs <= 0:
             raise InvalidArgumentError("timeout_secs must be positive", code="invalid_argument")
-        resolved_token = token
-        if resolved_token is None:
-            resolved_token = os.environ.get("CLONA_TOKEN") or os.environ.get("CLONA_API_KEY")
-        cleaned_token = resolved_token.strip() if resolved_token is not None else ""
+
+        resolved_key = api_key
+        if resolved_key is None:
+            resolved_key = os.environ.get(ENV_CLONA_API_KEY) or os.environ.get(_ENV_CLONA_TOKEN, "")
+
+        cleaned_key = resolved_key.strip()
+        if "://" in cleaned_key:
+            raise InvalidArgumentError("api_key holds a URL: pass the endpoint as endpoint=", code="invalid_argument")
+
         self._endpoint = cleaned
-        self._tenant = tenant
-        self._token: str | None = cleaned_token or None
+        self._api_key: str | None = cleaned_key or None
         self._timeout_secs = float(timeout_secs)
         self._traceparent = traceparent
         self._opener = urllib.request.build_opener(_AuthSafeRedirectHandler())
@@ -183,12 +319,8 @@ class ClonaClient:
         return self._endpoint
 
     @property
-    def tenant(self) -> str | None:
-        return self._tenant
-
-    @property
-    def token(self) -> str | None:
-        return self._token
+    def api_key(self) -> str | None:
+        return self._api_key
 
     @property
     def timeout_secs(self) -> float:
@@ -198,22 +330,11 @@ class ClonaClient:
     def traceparent(self) -> str | None:
         return self._traceparent
 
-    def with_tenant(self, tenant: str) -> ClonaClient:
-        """Returns a new client instance scoped to ``tenant``."""
+    def with_api_key(self, api_key: str | None) -> ClonaClient:
+        """Returns a new client instance authenticating with ``api_key`` (none when ``None``)."""
         return ClonaClient(
-            self._endpoint,
-            tenant=tenant,
-            token=self._token or "",
-            timeout_secs=self._timeout_secs,
-            traceparent=self._traceparent,
-        )
-
-    def with_token(self, token: str | None) -> ClonaClient:
-        """Returns a new client instance authenticating with ``token``."""
-        return ClonaClient(
-            self._endpoint,
-            tenant=self._tenant,
-            token=token if token is not None else "",
+            api_key if api_key is not None else "",
+            endpoint=self._endpoint,
             timeout_secs=self._timeout_secs,
             traceparent=self._traceparent,
         )
@@ -221,9 +342,8 @@ class ClonaClient:
     def with_traceparent(self, traceparent: str | None) -> ClonaClient:
         """Returns a new client instance propagating an explicit W3C ``traceparent``."""
         return ClonaClient(
-            self._endpoint,
-            tenant=self._tenant,
-            token=self._token or "",
+            self._api_key or "",
+            endpoint=self._endpoint,
             timeout_secs=self._timeout_secs,
             traceparent=traceparent,
         )
@@ -233,7 +353,7 @@ class ClonaClient:
     # ------------------------------------------------------------------
 
     def healthz(self) -> dict[str, Any]:
-        """Probes ``GET /healthz`` on the control plane."""
+        """Probes ``GET /healthz`` on the Clona API."""
         payload = self._raw_json_request("GET", "/healthz", None)
         if not isinstance(payload, dict):
             raise TransportError("unexpected non-object /healthz response", code="transport")
@@ -247,8 +367,8 @@ class ClonaClient:
         self,
         image: str,
         *,
-        vcpus: int | None = None,
-        memory_mib: int | None = None,
+        arch: CpuArch | None = None,
+        cpu_features: Sequence[str] | None = None,
         size: str | None = None,
         auto_resize: AutoResizePolicy | Mapping[str, Any] | None = None,
         labels: Mapping[str, str] | None = None,
@@ -259,8 +379,24 @@ class ClonaClient:
         env: Mapping[str, str] | None = None,
         env_json: str | None = None,
         extra_hosts: Mapping[str, str] | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
     ) -> Sandbox:
-        """Creates a new sandbox, optionally joining a named stack with ``{{sandbox:<peer>}}`` env."""
+        """Creates a new sandbox, optionally joining a named stack with ``{{sandbox:<peer>}}`` env.
+
+        Choose the ``size`` you need: auto-resize is not available yet, and an ``auto_resize`` policy with
+        ``enabled=True`` raises ``InvalidArgumentError``. With ``from_snapshot``, the ``size`` must have as many
+        vCPUs as the snapshot, else ``ConflictError`` is raised.
+
+        ``arch`` asks for a CPU architecture, and one that no host serves is refused. ``cpu_features`` (such as
+        ``["avx512"]``) requires a host that has them: forks and restores of the sandbox keep them, and
+        ``UnavailableError`` names those no host has.
+
+        The sandbox stops to a resumable snapshot after ``auto_stop_ttl_secs``
+        (``60``..``2_592_000``); ``no_auto_stop=True`` keeps it running until it is stopped or
+        destroyed. Without either, a default time may apply: a long job passes
+        ``no_auto_stop=True``.
+        """
         if env is not None and env_json is not None:
             raise InvalidArgumentError(
                 "pass either env or env_json, not both",
@@ -279,20 +415,20 @@ class ClonaClient:
             encoded_env_json = json.dumps(merged_env, sort_keys=True)
 
         body: dict[str, Any] = {"image": image}
-        if vcpus is not None:
-            body["vcpus"] = vcpus
-        if memory_mib is not None:
-            body["memory_mib"] = memory_mib
+        if arch is not None:
+            body["arch"] = normalize_cpu_arch(arch)
+        if cpu_features is not None:
+            body["cpu_features"] = list(check_cpu_features(cpu_features))
         if size is not None:
-            body["size"] = _normalize_vm_size(size)
+            body["size"] = normalize_vm_size(size)
         if auto_resize is not None:
             if isinstance(auto_resize, AutoResizePolicy):
-                body["auto_resize"] = auto_resize.to_dict()
+                ar_dict = auto_resize.to_dict()
             else:
                 ar_dict = dict(auto_resize)
-                if "max_size" in ar_dict and isinstance(ar_dict["max_size"], str):
-                    ar_dict["max_size"] = _normalize_vm_size(ar_dict["max_size"])
-                body["auto_resize"] = ar_dict
+            if "max_size" in ar_dict and isinstance(ar_dict["max_size"], str):
+                ar_dict["max_size"] = normalize_vm_size(ar_dict["max_size"], field_name="auto_resize.max_size")
+            body["auto_resize"] = ar_dict
         if labels:
             body["labels"] = dict(labels)
         if name is not None:
@@ -303,6 +439,7 @@ class ClonaClient:
             body["env_json"] = encoded_env_json
         if extra_hosts:
             body["extra_hosts"] = dict(extra_hosts)
+        _set_auto_stop_ttl(body, auto_stop_ttl_secs, no_auto_stop)
 
         data = self._envelope_request("POST", "/v1/sandboxes", body)
         return Sandbox.from_dict(data)
@@ -321,22 +458,41 @@ class ClonaClient:
         *,
         limit: int | None = None,
         labels: Mapping[str, str] | None = None,
+        arch: CpuArch | None = None,
+        live: bool = False,
     ) -> list[Sandbox]:
-        """Lists sandboxes in the current tenant, optionally filtered by ``labels``."""
+        """Lists your sandboxes, optionally filtered by ``labels`` and CPU ``arch``.
+
+        The newest come first, 100 of them without a ``limit``. ``live=True`` lists every sandbox that is not
+        terminated instead, in the order of their ids, and ``limit`` is then the size of the pages it reads.
+        """
         params: list[tuple[str, str]] = []
+        if live:
+            params.append(("live", "true"))
+            limit = _MAX_LIST_LIMIT if limit is None else limit
         if limit is not None:
             params.append(("limit", str(limit)))
+        if arch is not None:
+            params.append(("arch", normalize_cpu_arch(arch)))
         if labels:
             for key, value in labels.items():
                 params.append(("label", f"{key}={value}"))
-        path = "/v1/sandboxes"
-        if params:
-            path = f"{path}?{urllib.parse.urlencode(params)}"
-        data = self._envelope_request("GET", path, None)
-        raw = data.get("sandboxes")
-        if not isinstance(raw, list):
-            raise TransportError("missing sandboxes list", code="transport")
-        return [Sandbox.from_dict(item) for item in raw]
+        sandboxes: list[Sandbox] = []
+        after = ""
+        while True:
+            page = [*params, ("after", after)] if after else params
+            path = f"/v1/sandboxes?{urllib.parse.urlencode(page)}" if page else "/v1/sandboxes"
+            data = self._envelope_request("GET", path, None)
+            raw = data.get("sandboxes")
+            if not isinstance(raw, list):
+                raise TransportError("missing sandboxes list", code="transport")
+            sandboxes.extend(Sandbox.from_dict(item) for item in raw)
+            next_after = data.get("next_after")
+            if not live or next_after is None:
+                return sandboxes
+            if not isinstance(next_after, str) or next_after <= after:
+                raise TransportError("a page of the live sandboxes does not go past the one before", code="transport")
+            after = next_after
 
     def resize_sandbox(
         self,
@@ -345,11 +501,16 @@ class ClonaClient:
         *,
         reason: str | None = None,
     ) -> ResizeResult:
-        """Requests a live vertical resize to ``target_size`` (``s``, ``m``, ``l``, or ``xl``)."""
+        """Requests a resize of a running sandbox to ``target_size`` (``s``..``xl``, ``-hm``, or ``-hc``).
+
+        The number of vCPUs cannot change while a sandbox runs: only its memory can, between sizes with as many
+        vCPUs, such as ``s-hm`` and ``s``. Another number of vCPUs, or more memory than the sandbox was created
+        with, raises ``ConflictError``. Read ``status`` on the result: only ``applied`` changed the size.
+        """
         if not sandbox_id or not sandbox_id.strip():
             raise InvalidArgumentError("sandbox_id must not be empty", code="invalid_argument")
         quoted = urllib.parse.quote(sandbox_id, safe="")
-        body: dict[str, Any] = {"target_size": _normalize_vm_size(target_size)}
+        body: dict[str, Any] = {"target_size": normalize_vm_size(target_size, field_name="target_size")}
         if reason is not None:
             body["reason"] = reason
         data = self._envelope_request("POST", f"/v1/sandboxes/{quoted}/resize", body)
@@ -361,14 +522,105 @@ class ClonaClient:
         command: str,
         *,
         timeout_secs: int | None = None,
+        detach: bool = False,
+        log_file: str | None = None,
     ) -> ExecResult:
-        """Executes ``command`` inside a running sandbox."""
+        """Executes ``command`` inside a running sandbox.
+
+        Foreground runs accept ``timeout_secs`` from ``1`` to ``1800`` (default ``60``).
+        Pass ``detach=True`` to start the command in its own session and return immediately
+        with ``detached=True`` and ``pid``; ``log_file`` redirects detached stdout/stderr to a
+        normalized absolute path inside the sandbox and cannot be set without ``detach=True``.
+        """
+        if not sandbox_id or not sandbox_id.strip():
+            raise InvalidArgumentError("sandbox_id must not be empty", code="invalid_argument")
+        if not command or not command.strip():
+            raise InvalidArgumentError("command must not be empty", code="invalid_argument")
+        if detach:
+            if timeout_secs is not None:
+                raise InvalidArgumentError(
+                    "timeout_secs cannot be combined with detach=True",
+                    code="invalid_argument",
+                )
+            if log_file is not None:
+                _validate_exec_log_path(log_file)
+        else:
+            if log_file is not None:
+                raise InvalidArgumentError(
+                    "log_file requires detach=True",
+                    code="invalid_argument",
+                )
+            if timeout_secs is not None and (
+                isinstance(timeout_secs, bool)
+                or not isinstance(timeout_secs, int)
+                or timeout_secs < MIN_EXEC_TIMEOUT_SECS
+                or timeout_secs > MAX_EXEC_TIMEOUT_SECS
+            ):
+                raise InvalidArgumentError(
+                    f"timeout_secs must be between {MIN_EXEC_TIMEOUT_SECS} and {MAX_EXEC_TIMEOUT_SECS}",
+                    code="invalid_argument",
+                )
+
         quoted = urllib.parse.quote(sandbox_id, safe="")
         body: dict[str, Any] = {"command": command}
         if timeout_secs is not None:
             body["timeout_secs"] = timeout_secs
-        data = self._envelope_request("POST", f"/v1/sandboxes/{quoted}/exec", body)
+        if detach:
+            body["detach"] = True
+        if log_file is not None:
+            body["log_path"] = log_file
+
+        request_timeout: float | None = None
+        if not detach:
+            effective = timeout_secs if timeout_secs is not None else DEFAULT_EXEC_TIMEOUT_SECS
+            request_timeout = max(self._timeout_secs, float(effective + EXEC_HTTP_TIMEOUT_GRACE_SECS))
+
+        data = self._envelope_request(
+            "POST",
+            f"/v1/sandboxes/{quoted}/exec",
+            body,
+            timeout_secs=request_timeout,
+        )
         return ExecResult.from_dict(data)
+
+    def ps(
+        self,
+        sandbox_id: str,
+        *,
+        sort: str = "pid",
+        limit: int | None = None,
+    ) -> ProcessListResult:
+        """Lists live processes inside a running sandbox.
+
+        ``sort`` accepts ``"pid"``, ``"cpu"``, or ``"mem"``.
+        ``limit`` accepts ``1`` to ``512``.
+        """
+        if not sandbox_id or not sandbox_id.strip():
+            raise InvalidArgumentError("sandbox_id must not be empty", code="invalid_argument")
+        sort_key = _normalize_ps_sort(sort)
+        if limit is not None and (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < 1
+            or limit > MAX_PROCESS_LIST_LIMIT
+        ):
+            raise InvalidArgumentError(
+                f"limit must be between 1 and {MAX_PROCESS_LIST_LIMIT}",
+                code="invalid_argument",
+            )
+        quoted = urllib.parse.quote(sandbox_id, safe="")
+        path = f"/v1/sandboxes/{quoted}/processes"
+        if sort_key == "pid" and limit is not None:
+            path = f"{path}?{urllib.parse.urlencode({'max_entries': str(limit)})}"
+        data = self._envelope_request("GET", path, None)
+        result = ProcessListResult.from_dict(data)
+        ordered = _sort_and_limit_processes(result.processes, sort_key, limit)
+        return ProcessListResult(
+            sandbox_id=result.sandbox_id,
+            total_memory_kib=result.total_memory_kib,
+            uptime_secs=result.uptime_secs,
+            processes=ordered,
+        )
 
     def screenshot(
         self,
@@ -397,7 +649,12 @@ class ClonaClient:
         return raw_bytes
 
     def snapshot_sandbox(self, sandbox_id: str, *, label: str | None = None) -> Snapshot:
-        """Captures an immutable snapshot of ``sandbox_id``."""
+        """Captures an immutable snapshot of ``sandbox_id``.
+
+        When it takes longer than the request, this raises ``TimeoutError``. With a ``snapshot_id`` in ``details``
+        the snapshot is still being made, and :meth:`get_snapshot` tells when it is complete. Without one it had not
+        begun: send the request again.
+        """
         quoted = urllib.parse.quote(sandbox_id, safe="")
         body: dict[str, Any] = {}
         if label is not None:
@@ -409,26 +666,37 @@ class ClonaClient:
         self,
         snapshot_id: str,
         *,
-        vcpus: int | None = None,
-        memory_mib: int | None = None,
+        size: str | None = None,
         extra_hosts: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
         allow_cold_start: bool = False,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
     ) -> Sandbox:
         """Restores a new sandbox from ``snapshot_id``.
 
         Fails closed when ``snapshot_id`` is unavailable on an eligible host unless
         ``allow_cold_start=True`` is explicitly passed; check ``sandbox.boot_mode``
-        (``"snapshot"`` vs ``"cold_start"``) and ``sandbox.cold_start_reason``.
+        (``"snapshot"`` vs ``"cold_start"``) and ``sandbox.cold_start_reason``. A snapshot of a
+        browser or desktop image has no cold start.
+        ``size`` must have as many vCPUs as the snapshot, else ``ConflictError`` is raised, even with
+        ``allow_cold_start=True``. Without it, the sandbox has the snapshot's size.
+        The restored sandbox takes ``auto_stop_ttl_secs`` or ``no_auto_stop`` (else a default
+        time may apply), never the TTL of the sandbox the snapshot came from.
+        ``labels`` are the restored sandbox's only labels: it takes none from the snapshot.
+        It keeps the network policies, VPC, DNS filter, Security Box settings and disabled output
+        history of the source sandbox, and raises ``ConflictError`` when it cannot.
         """
         body: dict[str, Any] = {"snapshot_id": snapshot_id}
-        if vcpus is not None:
-            body["vcpus"] = vcpus
-        if memory_mib is not None:
-            body["memory_mib"] = memory_mib
+        if size is not None:
+            body["size"] = normalize_vm_size(size)
         if extra_hosts:
             body["extra_hosts"] = dict(extra_hosts)
+        if labels:
+            body["labels"] = dict(labels)
         if allow_cold_start:
             body["allow_cold_start"] = True
+        _set_auto_stop_ttl(body, auto_stop_ttl_secs, no_auto_stop)
         data = self._envelope_request("POST", "/v1/sandboxes/restore", body)
         return Sandbox.from_dict(data)
 
@@ -436,16 +704,35 @@ class ClonaClient:
         self,
         sandbox_id: str,
         *,
+        snapshot_id: str | None = None,
         count: int | None = None,
         extra_hosts: Mapping[str, str] | None = None,
+        labels: Mapping[str, str] | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
     ) -> ForkResult:
-        """Forks one or more independent sandboxes from ``sandbox_id``."""
+        """Forks one or more independent sandboxes from ``sandbox_id``.
+
+        A fork first makes a snapshot of the sandbox. When that takes longer than the request, this raises
+        ``TimeoutError`` as :meth:`snapshot_sandbox` does: pass the ``snapshot_id`` of ``details`` to go on from it.
+        A fork of a stack service gets a service name of its own, the ``service`` of its sandbox in the result.
+        Each fork takes ``auto_stop_ttl_secs`` or ``no_auto_stop`` (else a default time may apply), never
+        the parent's TTL.
+        ``labels`` are set on every fork, over those of its source.
+        A fork keeps the network rules of its source. The policies that its labels select are added to them
+        and never open a destination that the source could not reach.
+        """
         quoted = urllib.parse.quote(sandbox_id, safe="")
         body: dict[str, Any] = {}
+        if snapshot_id is not None:
+            body["snapshot_id"] = snapshot_id
         if count is not None:
             body["count"] = count
         if extra_hosts:
             body["extra_hosts"] = dict(extra_hosts)
+        if labels:
+            body["labels"] = dict(labels)
+        _set_auto_stop_ttl(body, auto_stop_ttl_secs, no_auto_stop)
         data = self._envelope_request("POST", f"/v1/sandboxes/{quoted}/fork", body)
         return ForkResult.from_dict(data)
 
@@ -455,12 +742,74 @@ class ClonaClient:
         data = self._envelope_request("DELETE", f"/v1/sandboxes/{quoted}", None)
         return parse_bool_field(data, "destroyed")
 
+    def stop_sandbox(self, sandbox_id: str) -> StopResult:
+        """Stops ``sandbox_id`` to a snapshot; :meth:`resume_sandbox` restarts it under the same id."""
+        if not sandbox_id or not sandbox_id.strip():
+            raise InvalidArgumentError("sandbox_id must not be empty", code="invalid_argument")
+        quoted = urllib.parse.quote(sandbox_id, safe="")
+        data = self._envelope_request("POST", f"/v1/sandboxes/{quoted}/stop", {})
+        return StopResult.from_dict(data)
+
+    def resume_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
+    ) -> ResumeResult:
+        """Resumes a stopped or paused ``sandbox_id`` in place.
+
+        Without ``auto_stop_ttl_secs`` or ``no_auto_stop`` the sandbox keeps the auto-stop TTL it was stopped with.
+        """
+        if not sandbox_id or not sandbox_id.strip():
+            raise InvalidArgumentError("sandbox_id must not be empty", code="invalid_argument")
+        body: dict[str, Any] = {}
+        _set_auto_stop_ttl(body, auto_stop_ttl_secs, no_auto_stop)
+        quoted = urllib.parse.quote(sandbox_id, safe="")
+        data = self._envelope_request("POST", f"/v1/sandboxes/{quoted}/resume", body)
+        return ResumeResult.from_dict(data)
+
+    def extend_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        hours: int | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
+    ) -> ExtendResult:
+        """Sets the auto-stop TTL of ``sandbox_id`` to ``hours`` (1 to 720) or ``auto_stop_ttl_secs`` (60 to 2592000).
+
+        On a running sandbox the deadline moves to that TTL from now, and the TTL is kept for later
+        resumes. On a stopped one it is saved and starts at the next resume. ``no_auto_stop=True`` turns
+        auto-stop off instead. Exactly one of the three is required.
+        """
+        if not sandbox_id or not sandbox_id.strip():
+            raise InvalidArgumentError("sandbox_id must not be empty", code="invalid_argument")
+        if (hours is not None) + (auto_stop_ttl_secs is not None) + bool(no_auto_stop) != 1:
+            raise InvalidArgumentError(
+                "pass exactly one of hours, auto_stop_ttl_secs or no_auto_stop",
+                code="invalid_argument",
+            )
+        ttl = auto_stop_ttl_secs
+        if hours is not None:
+            if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_EXTEND_HOURS:
+                raise InvalidArgumentError(
+                    f"hours must be an integer between 1 and {MAX_EXTEND_HOURS}",
+                    code="invalid_argument",
+                )
+            ttl = hours * 3_600
+        body: dict[str, Any] = {}
+        _set_auto_stop_ttl(body, ttl, no_auto_stop)
+        quoted = urllib.parse.quote(sandbox_id, safe="")
+        data = self._envelope_request("PATCH", f"/v1/sandboxes/{quoted}", body)
+        return ExtendResult.from_dict(data)
+
     def sandbox(
         self,
         image: str,
         *,
-        vcpus: int | None = None,
-        memory_mib: int | None = None,
+        arch: CpuArch | None = None,
+        cpu_features: Sequence[str] | None = None,
         size: str | None = None,
         auto_resize: AutoResizePolicy | Mapping[str, Any] | None = None,
         labels: Mapping[str, str] | None = None,
@@ -471,12 +820,14 @@ class ClonaClient:
         env: Mapping[str, str] | None = None,
         env_json: str | None = None,
         extra_hosts: Mapping[str, str] | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
     ) -> SandboxHandle:
-        """Creates a sandbox wrapped in a leak-free RAII context manager."""
+        """:meth:`create_sandbox` as a context manager that destroys the sandbox when the block ends."""
         sbx = self.create_sandbox(
             image,
-            vcpus=vcpus,
-            memory_mib=memory_mib,
+            arch=arch,
+            cpu_features=cpu_features,
             size=size,
             auto_resize=auto_resize,
             labels=labels,
@@ -487,6 +838,8 @@ class ClonaClient:
             env=env,
             env_json=env_json,
             extra_hosts=extra_hosts,
+            auto_stop_ttl_secs=auto_stop_ttl_secs,
+            no_auto_stop=no_auto_stop,
         )
         return SandboxHandle(self, sbx)
 
@@ -501,7 +854,7 @@ class ClonaClient:
         kind: str | None = None,
         limit: int | None = None,
     ) -> list[SandboxEvent]:
-        """Lists tenant-scoped operational and billing lifecycle events (newest first)."""
+        """Lists your operational and billing lifecycle events (newest first)."""
         params: list[tuple[str, str]] = []
         if sandbox_id is not None:
             params.append(("sandbox_id", sandbox_id))
@@ -518,19 +871,43 @@ class ClonaClient:
             raise TransportError("missing events list", code="transport")
         return [SandboxEvent.from_dict(item) for item in raw]
 
+    @staticmethod
+    def _rule_selector(rule: str, selector: Mapping[str, str] | None, all_sandboxes: bool) -> dict[str, str]:
+        """The labels ``rule`` applies to: none, which is every sandbox, only when ``all_sandboxes`` asks for it."""
+        if selector:
+            if all_sandboxes:
+                raise InvalidArgumentError(
+                    "pass either selector or all_sandboxes=True, not both",
+                    code="invalid_argument",
+                )
+            return dict(selector)
+        if not all_sandboxes:
+            raise InvalidArgumentError(
+                f'{rule} needs a selector: pass selector={{"env": "ci"}} for the sandboxes with that label, '
+                "or all_sandboxes=True for every sandbox of the project",
+                code="invalid_argument",
+            )
+        return {}
+
     def create_network_policy(
         self,
         name: str,
         *,
         selector: Mapping[str, str] | None = None,
+        all_sandboxes: bool = False,
         egress_allow: Sequence[str] | None = None,
         egress_deny: Sequence[str] | None = None,
         allow_default_egress: bool = True,
     ) -> NetworkPolicyRule:
-        """Creates a tenant-scoped label-selector egress network policy rule."""
+        """Creates an egress network policy rule for the sandboxes created from then on whose labels match ``selector``.
+
+        With ``all_sandboxes=True``, it applies to every sandbox of the project created from then on. A fork keeps
+        the rules of the sandbox it was made from, unless you give it new labels. Without a ``selector`` or
+        ``all_sandboxes=True``, ``InvalidArgumentError`` is raised and nothing is sent.
+        """
         body: dict[str, Any] = {
             "name": name,
-            "selector": dict(selector) if selector else {},
+            "selector": self._rule_selector("a network policy", selector, all_sandboxes),
             "egress_allow": list(egress_allow) if egress_allow else [],
             "egress_deny": list(egress_deny) if egress_deny else [],
             "allow_default_egress": allow_default_egress,
@@ -539,7 +916,7 @@ class ClonaClient:
         return NetworkPolicyRule.from_dict(data)
 
     def list_network_policies(self) -> list[NetworkPolicyRule]:
-        """Lists all egress network policy rules owned by the current tenant."""
+        """Lists all your egress network policy rules."""
         data = self._envelope_request("GET", "/v1/policies/network", None)
         raw = data.get("policies")
         if not isinstance(raw, list):
@@ -547,7 +924,7 @@ class ClonaClient:
         return [NetworkPolicyRule.from_dict(item) for item in raw]
 
     def delete_network_policy(self, policy_id: str) -> bool:
-        """Deletes a tenant-scoped egress network policy rule by ID."""
+        """Deletes an egress network policy rule by ID."""
         quoted = urllib.parse.quote(policy_id, safe="")
         data = self._envelope_request("DELETE", f"/v1/policies/network/{quoted}", None)
         return parse_bool_field(data, "deleted")
@@ -559,11 +936,17 @@ class ClonaClient:
         secret_value: str,
         *,
         selector: Mapping[str, str] | None = None,
+        all_sandboxes: bool = False,
     ) -> SecretBindingRule:
-        """Creates an encrypted label-selector secret binding injected into matching VMs at boot."""
+        """Creates an encrypted secret binding, injected at boot into the sandboxes whose labels match ``selector``.
+
+        With ``all_sandboxes=True``, every sandbox of the project receives it the next time it starts, existing
+        ones included. Without a ``selector`` or ``all_sandboxes=True``, ``InvalidArgumentError`` is raised and
+        nothing is sent.
+        """
         body: dict[str, Any] = {
             "name": name,
-            "selector": dict(selector) if selector else {},
+            "selector": self._rule_selector("a secret binding", selector, all_sandboxes),
             "env_key": env_key,
             "secret_value": secret_value,
         }
@@ -571,7 +954,7 @@ class ClonaClient:
         return SecretBindingRule.from_dict(data)
 
     def list_secret_bindings(self) -> list[SecretBindingRule]:
-        """Lists secret binding metadata for the current tenant (never returns secret values)."""
+        """Lists your secret binding metadata (never returns secret values)."""
         data = self._envelope_request("GET", "/v1/policies/secrets", None)
         raw = data.get("bindings")
         if not isinstance(raw, list):
@@ -579,7 +962,7 @@ class ClonaClient:
         return [SecretBindingRule.from_dict(item) for item in raw]
 
     def delete_secret_binding(self, binding_id: str) -> bool:
-        """Deletes a tenant-scoped encrypted secret binding by ID."""
+        """Deletes an encrypted secret binding by ID."""
         quoted = urllib.parse.quote(binding_id, safe="")
         data = self._envelope_request("DELETE", f"/v1/policies/secrets/{quoted}", None)
         return parse_bool_field(data, "deleted")
@@ -589,30 +972,67 @@ class ClonaClient:
     # ------------------------------------------------------------------
 
     def list_stacks(self) -> list[StackSummary]:
-        """Lists active named stacks in the current tenant."""
+        """Lists your active named stacks."""
         data = self._envelope_request("GET", "/v1/stacks", None)
         raw = data.get("stacks")
         if not isinstance(raw, list):
             raise TransportError("missing stacks list", code="transport")
         return [StackSummary.from_dict(item) for item in raw]
 
-    def snapshot_stack(self, stack: str, *, label: str | None = None) -> StackSnapshot:
-        """Snapshots every active service in ``stack``."""
+    def snapshot_stack(
+        self, stack: str, *, label: str | None = None, timeout_secs: float | None = None
+    ) -> StackSnapshot:
+        """Snapshots every active service in ``stack``: all of them, or none is kept.
+
+        The services are saved one after the other. ``timeout_secs`` is how long to wait for all of them, the
+        client's own ``timeout_secs`` without it. A request that it cuts raises ``TransportError`` and keeps no
+        snapshot, unless the last one was already made: :meth:`list_snapshots` tells.
+        """
+        if timeout_secs is not None and timeout_secs <= 0:
+            raise InvalidArgumentError("timeout_secs must be positive", code="invalid_argument")
         quoted = urllib.parse.quote(stack, safe="")
         body: dict[str, Any] = {}
         if label is not None:
             body["label"] = label
-        data = self._envelope_request("POST", f"/v1/stacks/{quoted}/snapshot", body)
+        data = self._envelope_request("POST", f"/v1/stacks/{quoted}/snapshot", body, timeout_secs=timeout_secs)
         return StackSnapshot.from_dict(data)
 
-    def fork_stack(self, source_stack: str, target_stack: str) -> StackForkResult:
-        """Snapshots and forks every active service in ``source_stack`` into ``target_stack``."""
+    def fork_stack(
+        self,
+        source_stack: str,
+        target_stack: str,
+        *,
+        snapshot: StackSnapshot | None = None,
+        max_lifetime_secs: int | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
+        labels: Mapping[str, str] | None = None,
+        timeout_secs: float | None = None,
+    ) -> StackForkResult:
+        """Forks every service of ``source_stack`` into ``target_stack``: all of them are admitted, or none is.
+
+        Each forked sandbox then starts on its own: :meth:`get_sandbox` tells when it runs or that it failed.
+
+        ``snapshot``, what :meth:`snapshot_stack` returned, is restored instead of a new capture: the fork has the
+        services it holds, and its source stack may be gone. ``max_lifetime_secs``, ``auto_stop_ttl_secs`` or
+        ``no_auto_stop``, and ``labels`` apply to every forked sandbox.
+
+        Without ``snapshot``, the services are saved one after the other. ``timeout_secs`` is how long to wait for
+        the answer, the client's own ``timeout_secs`` without it. A request that it cuts raises ``TransportError``
+        and leaves every forked sandbox or none: :meth:`list_sandboxes` tells.
+        """
+        if timeout_secs is not None and timeout_secs <= 0:
+            raise InvalidArgumentError("timeout_secs must be positive", code="invalid_argument")
         quoted = urllib.parse.quote(source_stack, safe="")
-        data = self._envelope_request(
-            "POST",
-            f"/v1/stacks/{quoted}/fork",
-            {"target_stack": target_stack},
-        )
+        body: dict[str, Any] = {"target_stack": target_stack}
+        if snapshot is not None:
+            body["snapshots"] = [dataclasses.asdict(entry) for entry in snapshot.snapshots]
+        if max_lifetime_secs is not None:
+            body["max_lifetime_secs"] = max_lifetime_secs
+        _set_auto_stop_ttl(body, auto_stop_ttl_secs, no_auto_stop)
+        if labels:
+            body["labels"] = dict(labels)
+        data = self._envelope_request("POST", f"/v1/stacks/{quoted}/fork", body, timeout_secs=timeout_secs)
         return StackForkResult.from_dict(data)
 
     def destroy_stack(self, stack: str) -> StackDestroyResult:
@@ -621,9 +1041,29 @@ class ClonaClient:
         data = self._envelope_request("DELETE", f"/v1/stacks/{quoted}", None)
         return StackDestroyResult.from_dict(data)
 
-    def forked_stack(self, source_stack: str, target_stack: str) -> StackHandle:
-        """Forks ``source_stack`` into ``target_stack`` wrapped in a leak-free context manager."""
-        forked = self.fork_stack(source_stack, target_stack)
+    def forked_stack(
+        self,
+        source_stack: str,
+        target_stack: str,
+        *,
+        snapshot: StackSnapshot | None = None,
+        max_lifetime_secs: int | None = None,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
+        labels: Mapping[str, str] | None = None,
+        timeout_secs: float | None = None,
+    ) -> StackHandle:
+        """:meth:`fork_stack` as a context manager that destroys the fork when the block ends."""
+        forked = self.fork_stack(
+            source_stack,
+            target_stack,
+            snapshot=snapshot,
+            max_lifetime_secs=max_lifetime_secs,
+            auto_stop_ttl_secs=auto_stop_ttl_secs,
+            no_auto_stop=no_auto_stop,
+            labels=labels,
+            timeout_secs=timeout_secs,
+        )
         return StackHandle(self, forked)
 
     def stack_up(
@@ -634,8 +1074,18 @@ class ClonaClient:
         timeout_secs: float = 120.0,
         poll_interval_secs: float = 0.5,
         rollback_on_error: bool = True,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
     ) -> StackUpResult:
-        """Boots a declarative ``clona.toml`` stack in topological dependency waves."""
+        """Boots a declarative ``clona.toml`` stack in topological dependency waves.
+
+        A service name that a sandbox of the stack already holds raises :class:`ConflictError`. With
+        ``rollback_on_error``, a boot that fails or is interrupted (``KeyboardInterrupt`` or any other exception
+        raised in the calling thread) destroys the sandboxes of this call and no others. They carry the label
+        ``clona.boot.id``, which finds the one whose create has no known outcome. The exception has a note with the
+        call that lists them when a create has no known outcome or a sandbox could not be destroyed.
+        ``auto_stop_ttl_secs`` or ``no_auto_stop`` applies to every sandbox of the stack.
+        """
         if timeout_secs <= 0:
             raise InvalidArgumentError("timeout_secs must be positive", code="invalid_argument")
         if poll_interval_secs <= 0:
@@ -651,20 +1101,69 @@ class ClonaClient:
         )
         plan = cfg.resolve(stack_name=name)
         booted: list[StackServiceInstance] = []
+        created: list[str] = []
+        boot_id = secrets.token_hex(16)
+        stop = threading.Event()
+        # The services whose create was sent, and may have made a sandbox that `created` lacks.
+        in_flight: set[str] = set()
+        rollback_started = threading.Event()
+        find_call = f"`list_sandboxes(live=True, labels={{'{_BOOT_ID_LABEL}': '{boot_id}'}})`"
         deadline = time.monotonic() + float(timeout_secs)
 
-        def boot_one(spec: ResolvedServiceSpec) -> StackServiceInstance:
-            sbx = self.create_sandbox(
-                spec.image,
-                vcpus=spec.vcpus,
-                memory_mib=spec.memory_mib,
-                name=spec.name,
-                from_snapshot=spec.snapshot,
-                stack=plan.stack_name,
-                service=spec.name,
-                env=spec.env,
-                extra_hosts=spec.hosts,
-            )
+        def check_stop(service: str) -> None:
+            if stop.is_set():
+                raise ClonaError(f"the boot of service {service!r} was stopped", code="internal")
+
+        def roll_back() -> None:
+            for sandbox_id in created[::-1]:
+                try:
+                    self.destroy_sandbox(sandbox_id)
+                except NotFoundError:
+                    pass
+                except Exception:
+                    continue
+                # Only now: a destroy that failed or was interrupted is left to the next rollback.
+                created.remove(sandbox_id)
+
+        def roll_back_in_flight() -> None:
+            with contextlib.suppress(Exception):
+                for sandbox in self.list_sandboxes(live=True, labels={_BOOT_ID_LABEL: boot_id}):
+                    if sandbox.sandbox_id not in created:
+                        created.append(sandbox.sandbox_id)
+            roll_back()
+
+        def boot_one(spec: ResolvedServiceSpec, admitted: threading.Event) -> StackServiceInstance:
+            while not admitted.wait(0.05):
+                check_stop(spec.name)
+            check_stop(spec.name)
+            in_flight.add(spec.name)
+            try:
+                sbx = self.create_sandbox(
+                    spec.image,
+                    arch=spec.arch,
+                    cpu_features=spec.cpu_features,
+                    size=spec.size,
+                    labels={_BOOT_ID_LABEL: boot_id},
+                    name=spec.name,
+                    from_snapshot=spec.snapshot,
+                    stack=plan.stack_name,
+                    service=spec.name,
+                    env=spec.env,
+                    extra_hosts=spec.hosts,
+                    auto_stop_ttl_secs=auto_stop_ttl_secs,
+                    no_auto_stop=no_auto_stop,
+                )
+            except ClonaError as error:
+                is_unknown = isinstance(error, (TransportError, InternalError, UnavailableError, ClonaTimeoutError))
+                if not is_unknown or error.details.get("sandbox_created") is False:
+                    in_flight.discard(spec.name)
+                raise
+            created.append(sbx.sandbox_id)
+            in_flight.discard(spec.name)
+            if rollback_started.is_set():
+                # Answered after a second interrupt: the last rollback may have read `created` already.
+                with contextlib.suppress(Exception):
+                    self.destroy_sandbox(sbx.sandbox_id)
             while sbx.status != "running":
                 if sbx.status in {"failed", "terminated"}:
                     raise ClonaError(
@@ -677,11 +1176,13 @@ class ClonaClient:
                         code="timeout",
                         retryable=True,
                     )
-                time.sleep(min(poll_interval_secs, max(0.01, deadline - time.monotonic())))
+                stop.wait(min(poll_interval_secs, max(0.01, deadline - time.monotonic())))
+                check_stop(spec.name)
                 sbx = self.get_sandbox(sbx.sandbox_id)
 
             startup_exec: ExecResult | None = None
             if spec.command is not None:
+                check_stop(spec.name)
                 startup_exec = self.exec_sandbox(sbx.sandbox_id, spec.command)
                 if startup_exec.exit_code != 0:
                     raise ClonaError(
@@ -697,21 +1198,43 @@ class ClonaClient:
                 startup_exec=startup_exec,
             )
 
+        # Every create runs in the pool: an interrupt is raised in the calling thread, where it would drop the
+        # answer that names the sandbox to destroy.
         try:
-            for wave in plan.waves:
-                if len(wave) == 1:
-                    booted.append(boot_one(wave[0]))
-                else:
-                    with ThreadPoolExecutor(max_workers=min(8, len(wave))) as pool:
-                        futures = [pool.submit(boot_one, spec) for spec in wave]
-                        for fut in futures:
-                            booted.append(fut.result())
-        except Exception:
-            if rollback_on_error:
+            with ThreadPoolExecutor(max_workers=8) as pool:
                 try:
-                    self.destroy_stack(plan.stack_name)
-                except (NotFoundError, Exception):
-                    pass
+                    for wave in plan.waves:
+                        # An interrupt inside submit can hide its thread from the pool, which then does not wait
+                        # for it: no service is created before the whole wave is submitted.
+                        admitted = threading.Event()
+                        futures = [pool.submit(boot_one, spec, admitted) for spec in wave]
+                        admitted.set()
+                        booted.extend(fut.result() for fut in futures)
+                except BaseException:
+                    stop.set()
+                    if rollback_on_error:
+                        # A startup command ends with its sandbox, and the pool waits for it.
+                        roll_back()
+                    raise
+        except BaseException as error:
+            has_unknown_create = bool(in_flight)
+            if has_unknown_create:
+                # Before the rollback, which an interrupt can end.
+                error.add_note(
+                    f"The outcome of a create is unknown: {find_call} finds the sandboxes of this call that "
+                    "still run or start later."
+                )
+            if rollback_on_error:
+                rollback_started.set()
+                try:
+                    roll_back()
+                    if has_unknown_create:
+                        roll_back_in_flight()
+                finally:
+                    if created and not has_unknown_create:
+                        error.add_note(
+                            f"The rollback did not destroy every sandbox: {find_call} finds those that still run."
+                        )
             raise
 
         return StackUpResult(stack=plan.stack_name, services=tuple(booted))
@@ -724,14 +1247,18 @@ class ClonaClient:
         timeout_secs: float = 120.0,
         poll_interval_secs: float = 0.5,
         rollback_on_error: bool = True,
+        auto_stop_ttl_secs: int | None = None,
+        no_auto_stop: bool = False,
     ) -> ManagedStackHandle:
-        """Boots a declarative ``clona.toml`` stack wrapped in a leak-free RAII context manager."""
+        """:meth:`stack_up` as a context manager that destroys the stack when the block ends."""
         result = self.stack_up(
             config_path,
             name=name,
             timeout_secs=timeout_secs,
             poll_interval_secs=poll_interval_secs,
             rollback_on_error=rollback_on_error,
+            auto_stop_ttl_secs=auto_stop_ttl_secs,
+            no_auto_stop=no_auto_stop,
         )
         return ManagedStackHandle(self, result)
 
@@ -739,11 +1266,21 @@ class ClonaClient:
     # Snapshots
     # ------------------------------------------------------------------
 
-    def list_snapshots(self, *, limit: int | None = None) -> list[Snapshot]:
-        """Lists snapshots owned by the current tenant."""
-        path = "/v1/snapshots"
+    def list_snapshots(
+        self,
+        *,
+        limit: int | None = None,
+        arch: CpuArch | None = None,
+    ) -> list[Snapshot]:
+        """Lists your snapshots, optionally filtered by CPU ``arch``."""
+        params: list[tuple[str, str]] = []
         if limit is not None:
-            path = f"{path}?limit={limit}"
+            params.append(("limit", str(limit)))
+        if arch is not None:
+            params.append(("arch", normalize_cpu_arch(arch)))
+        path = "/v1/snapshots"
+        if params:
+            path = f"{path}?{urllib.parse.urlencode(params)}"
         data = self._envelope_request("GET", path, None)
         raw = data.get("snapshots")
         if not isinstance(raw, list):
@@ -751,10 +1288,21 @@ class ClonaClient:
         return [Snapshot.from_dict(item) for item in raw]
 
     def get_snapshot(self, snapshot_id: str) -> Snapshot:
-        """Fetches metadata for one snapshot."""
+        """Fetches metadata for one snapshot.
+
+        Raises ``ConflictError`` while the snapshot is still being made, and ``InternalError`` once it failed:
+        ``details`` hold its ``save``, and the ``error_code`` and ``snapshot_id`` a refused snapshot has.
+        """
         quoted = urllib.parse.quote(snapshot_id, safe="")
         data = self._envelope_request("GET", f"/v1/snapshots/{quoted}", None)
         inner = data.get("snapshot")
+        save = data.get("save")
+        if inner is None and isinstance(save, Mapping):
+            details = {"error_code": "SNAPSHOT_IN_PROGRESS", "snapshot_id": snapshot_id, "save": dict(save)}
+            if save.get("state") == "failed":
+                details["error_code"] = "SNAPSHOT_FAILED"
+                raise InternalError(str(save.get("reason") or "The snapshot failed."), details=details)
+            raise ConflictError("The snapshot is still being made.", code="conflict", details=details)
         if not isinstance(inner, Mapping):
             raise TransportError("missing snapshot object", code="transport")
         return Snapshot.from_dict(inner)
@@ -769,11 +1317,21 @@ class ClonaClient:
     # Images
     # ------------------------------------------------------------------
 
-    def list_images(self, *, limit: int | None = None) -> list[Image]:
-        """Lists registered guest images."""
-        path = "/v1/images"
+    def list_images(
+        self,
+        *,
+        limit: int | None = None,
+        arch: CpuArch | None = None,
+    ) -> list[Image]:
+        """Lists registered guest images, optionally filtered by CPU ``arch``."""
+        params: list[tuple[str, str]] = []
         if limit is not None:
-            path = f"{path}?limit={limit}"
+            params.append(("limit", str(limit)))
+        if arch is not None:
+            params.append(("arch", normalize_cpu_arch(arch)))
+        path = "/v1/images"
+        if params:
+            path = f"{path}?{urllib.parse.urlencode(params)}"
         data = self._envelope_request("GET", path, None)
         raw = data.get("images")
         if not isinstance(raw, list):
@@ -786,14 +1344,17 @@ class ClonaClient:
         kernel_path: str,
         rootfs_path: str,
         *,
+        arch: CpuArch | None = None,
         digest: str | None = None,
     ) -> Image:
-        """Registers a guest kernel + rootfs image in the catalog."""
+        """Records a guest image under ``name`` with the paths of its kernel and rootfs. Nothing is uploaded."""
         body: dict[str, Any] = {
             "name": name,
             "kernel_path": kernel_path,
             "rootfs_path": rootfs_path,
         }
+        if arch is not None:
+            body["arch"] = normalize_cpu_arch(arch)
         if digest is not None:
             body["digest"] = digest
         data = self._envelope_request("POST", "/v1/images", body)
@@ -807,16 +1368,13 @@ class ClonaClient:
     # ------------------------------------------------------------------
 
     def list_runner_pools(self, *, repo: str | None = None) -> list[RunnerPool]:
-        """Lists GitHub Actions JIT runner pools in the current tenant."""
+        """Lists your GitHub Actions JIT runner pools."""
         path = "/v1/runner-pools"
         if repo is not None:
             query = urllib.parse.urlencode({"repo": repo})
             path = f"{path}?{query}"
         data = self._envelope_request("GET", path, None)
-        raw = data.get("pools")
-        if not isinstance(raw, list):
-            raise TransportError("missing pools list", code="transport")
-        return [RunnerPool.from_dict(item) for item in raw]
+        return RunnerPool.list_from_dict(data)
 
     def create_runner_pool(
         self,
@@ -827,8 +1385,7 @@ class ClonaClient:
         *,
         snapshot_id: str | None = None,
         max_concurrency: int | None = None,
-        vcpus: int | None = None,
-        memory_mib: int | None = None,
+        size: str | None = None,
         extra_hosts: Mapping[str, str] | None = None,
     ) -> RunnerPool:
         """Creates a GitHub Actions JIT runner pool."""
@@ -843,10 +1400,8 @@ class ClonaClient:
             body["snapshot_id"] = snapshot_id
         if max_concurrency is not None:
             body["max_concurrency"] = max_concurrency
-        if vcpus is not None:
-            body["vcpus"] = vcpus
-        if memory_mib is not None:
-            body["memory_mib"] = memory_mib
+        if size is not None:
+            body["size"] = normalize_vm_size(size)
         if extra_hosts:
             body["extra_hosts"] = dict(extra_hosts)
         data = self._envelope_request("POST", "/v1/runner-pools", body)
@@ -934,7 +1489,7 @@ class ClonaClient:
                 err_obj = structured.get("error")
                 if isinstance(err_obj, Mapping):
                     wire = WireError.from_dict(err_obj)
-                    raise error_from_wire(wire.code, wire.message, retryable=wire.retryable)
+                    raise error_from_wire(wire.code, wire.message, retryable=wire.retryable, details=wire.details)
             raise ClonaError(f"MCP tool {name} returned error", code="mcp_tool_error")
         return dict(result)
 
@@ -955,11 +1510,46 @@ class ClonaClient:
         }
         if has_body:
             headers["Content-Type"] = "application/json"
-        if include_auth and self._token is not None:
-            headers["Authorization"] = f"Bearer {self._token}"
-        if self._tenant is not None:
-            headers[TENANT_HEADER] = self._tenant
+        if include_auth and self._api_key is not None:
+            headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
+
+    def _read_refusal(self, method: str, path: str, refusal: urllib.error.HTTPError) -> bytes:
+        try:
+            return refusal.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._unanswered_error(method, path, exc, status_code=refusal.code) from exc
+        finally:
+            refusal.close()
+
+    def _unanswered_error(
+        self,
+        method: str,
+        path: str,
+        cause: Exception,
+        *,
+        status_code: int | None = None,
+    ) -> TransportError:
+        """The error of a request sent and left without its whole answer: the API may have run it."""
+        status = "" if status_code is None else f" (HTTP {status_code})"
+        return TransportError(
+            f"no complete answer from {self._endpoint}{path}{status}: {cause}{self._unanswered_hint(method, path)}",
+            code="transport",
+            status_code=status_code,
+            retryable=True,
+        )
+
+    @staticmethod
+    def _unanswered_hint(method: str, path: str) -> str:
+        """What an unanswered request may have left running, empty when it leaves nothing to look for."""
+        if method == "POST" and _START_PATH.fullmatch(path):
+            return ". A sandbox may exist: look for it with list_sandboxes()"
+        if method == "DELETE" and path.startswith("/v1/stacks/"):
+            return ". Sandboxes of the stack may still exist: look for them with list_sandboxes()"
+        named = _SANDBOX_PATH.match(path)
+        if named is None:
+            return ""
+        return f". Sandbox {named['sandbox_id']} may still exist: read its status with get_sandbox()"
 
     def _raw_binary_request(
         self,
@@ -979,11 +1569,8 @@ class ClonaClient:
             with self._opener.open(req, timeout=self._timeout_secs) as resp:
                 return bytes(resp.read())
         except urllib.error.HTTPError as exc:
-            try:
-                status_code = int(exc.code)
-                raw_bytes = exc.read()
-            finally:
-                exc.close()
+            status_code = int(exc.code)
+            raw_bytes = self._read_refusal(method, path, exc)
             self._raise_http_envelope_or_transport(raw_bytes, status_code)
             raise AssertionError("unreachable")  # pragma: no cover
         except urllib.error.URLError as exc:
@@ -992,18 +1579,22 @@ class ClonaClient:
                 code="transport",
                 retryable=True,
             ) from exc
-        except OSError as exc:
+        except http.client.InvalidURL as exc:
             raise TransportError(
-                f"socket error talking to {url}: {exc}",
+                f"request to {url} failed: {exc}",
                 code="transport",
                 retryable=True,
             ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._unanswered_error(method, path, exc) from exc
 
     def _raw_json_request(
         self,
         method: str,
         path: str,
         body: Mapping[str, Any] | None,
+        *,
+        timeout_secs: float | None = None,
     ) -> Any:
         url = f"{self._endpoint}{path}"
         encoded_body = json.dumps(body).encode("utf-8") if body is not None else None
@@ -1013,16 +1604,14 @@ class ClonaClient:
             headers=self._build_headers(encoded_body is not None, include_auth=(path != "/healthz")),
             method=method,
         )
+        effective_timeout = self._timeout_secs if timeout_secs is None else timeout_secs
         try:
-            with self._opener.open(req, timeout=self._timeout_secs) as resp:
+            with self._opener.open(req, timeout=effective_timeout) as resp:
                 raw_bytes = resp.read()
                 status_code = int(resp.status)
         except urllib.error.HTTPError as exc:
-            try:
-                status_code = int(exc.code)
-                raw_bytes = exc.read()
-            finally:
-                exc.close()
+            status_code = int(exc.code)
+            raw_bytes = self._read_refusal(method, path, exc)
             self._raise_http_envelope_or_transport(raw_bytes, status_code)
         except urllib.error.URLError as exc:
             raise TransportError(
@@ -1030,12 +1619,14 @@ class ClonaClient:
                 code="transport",
                 retryable=True,
             ) from exc
-        except OSError as exc:
+        except http.client.InvalidURL as exc:
             raise TransportError(
-                f"socket error talking to {url}: {exc}",
+                f"request to {url} failed: {exc}",
                 code="transport",
                 retryable=True,
             ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._unanswered_error(method, path, exc) from exc
 
         try:
             return json.loads(raw_bytes.decode("utf-8"))
@@ -1063,6 +1654,7 @@ class ClonaClient:
                 wire.message,
                 retryable=wire.retryable,
                 status_code=status_code,
+                details=wire.details,
             )
         raise TransportError(
             f"HTTP {status_code} error without Clona error envelope",
@@ -1075,12 +1667,14 @@ class ClonaClient:
         method: str,
         path: str,
         body: Mapping[str, Any] | None,
+        *,
+        timeout_secs: float | None = None,
     ) -> Mapping[str, Any]:
-        raw = self._raw_json_request(method, path, body)
+        raw = self._raw_json_request(method, path, body, timeout_secs=timeout_secs)
         envelope = self._parse_envelope(raw)
         if envelope.status == "error":
             wire = envelope.error or WireError(code="internal", message="unknown error", retryable=False)
-            raise error_from_wire(wire.code, wire.message, retryable=wire.retryable)
+            raise error_from_wire(wire.code, wire.message, retryable=wire.retryable, details=wire.details)
         if not isinstance(envelope.data, Mapping):
             raise TransportError("envelope status=ok missing data object", code="transport")
         return envelope.data

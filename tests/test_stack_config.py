@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 SDK_SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SDK_SRC) not in sys.path:
     sys.path.insert(0, str(SDK_SRC))
 
 from clona import (  # noqa: E402
-    TENANT_HEADER,
     ClonaClient,
     ClonaError,
     InvalidArgumentError,
@@ -37,8 +41,7 @@ image = "ubuntu"
 [stack]
 name = "app-dev"
 image = "ci-runner"
-vcpus = 2
-memory_mib = 1024
+size = "s"
 
 [stack.hosts]
 "registry.local" = "10.1.0.9"
@@ -49,8 +52,7 @@ STACK_NAME = "${stack}"
 
 [services.db]
 image = "postgres-16"
-vcpus = 2
-memory_mib = 2048
+size = "s-hm"
 command = "pg_isready"
 
 [services.cache]
@@ -83,8 +85,23 @@ class _MockStackControlServer:
         self.created: list[dict[str, Any]] = []
         self.execs: list[tuple[str, str]] = []
         self.destroyed_stacks: list[str] = []
+        self.destroyed_sandboxes: list[str] = []
+        self.held_services: set[str] = set()
         self.requested_paths: list[str] = []
         self.fail_exec_substr: str | None = None
+        self.interrupted_step: str | None = None
+        self.interrupted = False
+        self.lost_service: str | None = None
+        self.cut_status: int | None = None
+        # The status, code and details of an error: that of a held service, and of the lost one in place of a cut.
+        self.held_error: tuple[int, str, dict[str, Any] | None] = (409, "conflict", None)
+        self.lost_error: tuple[int, str, dict[str, Any] | None] | None = None
+        # The number of destroys that fail first, and their error.
+        self.failed_destroys = 0
+        self.destroy_error: tuple[int, str, dict[str, Any] | None] = (503, "unavailable", None)
+        self.create_received = threading.Event()
+        self.creates_released = threading.Event()
+        self.sandbox_destroyed = threading.Event()
         self._counter = 0
         self._sandboxes: dict[str, dict[str, Any]] = {}
         parent = self
@@ -92,6 +109,16 @@ class _MockStackControlServer:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 return
+
+            def _interrupt(self, step: str) -> bool:
+                """Sends one SIGINT to the thread of the test, the first time a request reaches its step."""
+                if parent.interrupted_step != step:
+                    return False
+                with parent.lock:
+                    is_first, parent.interrupted = not parent.interrupted, True
+                if is_first:
+                    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                return True
 
             def _read_json(self) -> Any:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -106,20 +133,50 @@ class _MockStackControlServer:
                 self.end_headers()
                 self.wfile.write(payload)
 
+            def _lose_answer(self) -> None:
+                if parent.lost_error is not None:
+                    self._send_error(*parent.lost_error)
+                    return
+                if parent.cut_status is None:
+                    self.send_error(502)
+                    return
+                self.send_response(parent.cut_status)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b"{")
+
+            def _send_error(self, status: int, code: str, details: dict[str, Any] | None) -> None:
+                error: dict[str, Any] = {"code": code, "message": f"the mock answers {code}", "retryable": False}
+                if details is not None:
+                    error["details"] = details
+                payload = json.dumps({"version": 1, "status": "error", "error": error}).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 path = parsed.path
                 body = self._read_json()
-                tenant = self.headers.get(TENANT_HEADER, "ten_owner")
+                tenant = "ten_owner"
 
                 with parent.lock:
                     parent.requested_paths.append(path)
 
                 if path == "/v1/sandboxes":
                     with parent.lock:
+                        env_map = json.loads(body["env_json"]) if body.get("env_json") else {}
+                        held = env_map.get("CLONA_SERVICE") in parent.held_services
+                    if held:
+                        self._send_error(*parent.held_error)
+                        return
+                    if self._interrupt("receive"):
+                        parent.creates_released.wait(10)
+                    with parent.lock:
                         parent._counter += 1
                         sbx_id = f"sbx_01STACK{parent._counter:020d}"
-                        env_map = json.loads(body["env_json"]) if body.get("env_json") else {}
                         parent.created.append(
                             {
                                 "sandbox_id": sbx_id,
@@ -128,13 +185,20 @@ class _MockStackControlServer:
                             }
                         )
                         # First service returns "restoring" once to verify polling until "running".
-                        initial_status = "restoring" if env_map.get("CLONA_SERVICE") == "db" else "running"
+                        restoring = env_map.get("CLONA_SERVICE") == "db" or parent.interrupted_step == "poll"
+                        initial_status = "restoring" if restoring else "running"
                         parent._sandboxes[sbx_id] = {
                             "sandbox_id": sbx_id,
                             "tenant_id": tenant,
                             "status": initial_status,
                             "polls": 0,
                         }
+                    parent.create_received.set()
+                    if self._interrupt("create"):
+                        parent.creates_released.wait(10)
+                    if env_map.get("CLONA_SERVICE") == parent.lost_service:
+                        self._lose_answer()
+                        return
                     self._send_envelope(
                         200,
                         {
@@ -154,6 +218,8 @@ class _MockStackControlServer:
                             parent.fail_exec_substr is not None
                             and parent.fail_exec_substr in cmd
                         )
+                    if self._interrupt("exec"):
+                        parent.sandbox_destroyed.wait(10)
                     self._send_envelope(
                         200,
                         {
@@ -168,17 +234,38 @@ class _MockStackControlServer:
 
                 self.send_error(404)
 
+            def _send_live_page(self, query: dict[str, list[str]]) -> None:
+                """A page of two at most, whatever the limit, so that a boot of more has several."""
+                key, _, value = query["label"][0].partition("=")
+                after = query.get("after", [""])[0]
+                with parent.lock:
+                    rows = [
+                        {"sandbox_id": row["sandbox_id"], "tenant_id": "ten_owner", "status": "running"}
+                        for row in parent.created
+                        if row["body"].get("labels", {}).get(key) == value
+                        and row["sandbox_id"] > after
+                        and row["sandbox_id"] not in parent.destroyed_sandboxes
+                    ]
+                page: dict[str, Any] = {"sandboxes": rows[:2]}
+                if len(rows) > 2:
+                    page["next_after"] = rows[1]["sandbox_id"]
+                self._send_envelope(200, page)
+
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 path = parsed.path
                 with parent.lock:
                     parent.requested_paths.append(path)
+                if path == "/v1/sandboxes":
+                    self._send_live_page(parse_qs(parsed.query))
+                    return
                 if path.startswith("/v1/sandboxes/"):
                     sbx_id = path.split("/")[3]
+                    interrupted = self._interrupt("poll")
                     with parent.lock:
                         rec = parent._sandboxes[sbx_id]
                         rec["polls"] += 1
-                        rec["status"] = "running"
+                        rec["status"] = "restoring" if interrupted else "running"
                         payload = {
                             "sandbox_id": rec["sandbox_id"],
                             "tenant_id": rec["tenant_id"],
@@ -206,6 +293,20 @@ class _MockStackControlServer:
                         },
                     )
                     return
+                if path.startswith("/v1/sandboxes/"):
+                    sbx_id = path.split("/")[3]
+                    with parent.lock:
+                        is_failed = parent.failed_destroys > 0
+                        if is_failed:
+                            parent.failed_destroys -= 1
+                        else:
+                            parent.destroyed_sandboxes.append(sbx_id)
+                    if is_failed:
+                        self._send_error(*parent.destroy_error)
+                        return
+                    parent.sandbox_destroyed.set()
+                    self._send_envelope(200, {"sandbox_id": sbx_id, "destroyed": True})
+                    return
                 self.send_error(404)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -224,6 +325,10 @@ class _MockStackControlServer:
 
 
 class StackConfigUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # A run started with SIGINT ignored, as a script's background job is, has no handler that raises.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+
     def test_parses_waves_replicas_inheritance_and_interpolation(self) -> None:
         cfg = parse_stack_config(SAMPLE_STACK_TOML)
         self.assertEqual(
@@ -240,9 +345,9 @@ class StackConfigUnitTests(unittest.TestCase):
 
         by_name = {s.name: s for s in plan.services}
         self.assertEqual(by_name["db"].image, "postgres-16")
-        self.assertEqual(by_name["db"].memory_mib, 2048)
-        self.assertEqual(by_name["db"].vcpus, 2)
+        self.assertEqual(by_name["db"].size, "s-hm")
         self.assertEqual(by_name["db"].hosts, {"registry.local": "10.1.0.9"})
+        self.assertEqual(by_name["cache"].size, "s")
 
         self.assertEqual(by_name["cache"].image, "ci-runner")
         self.assertEqual(by_name["cache"].snapshot, "snp_01WARMCACHE0000000000000")
@@ -335,23 +440,23 @@ name = "bad-host"
 [stack]
 name = "k8s-dev"
 
-[services.control-plane]
+[services.lead-node]
 image = "ci-runner"
 
 [services.worker]
-depends_on = ["control-plane"]
+depends_on = ["lead-node"]
 replicas = 2
-command = "echo 'joined https://${dns.control-plane}:6443 in ${stack}'"
+command = "echo 'joined https://${dns.lead-node}:6443 in ${stack}'"
 """
         plan = parse_stack_config(raw).resolve(stack_name="pr-77")
         by_name = {s.name: s for s in plan.services}
         self.assertEqual(
             by_name["worker-1"].command,
-            "echo 'joined https://control-plane.pr-77.internal:6443 in pr-77'",
+            "echo 'joined https://lead-node.pr-77.internal:6443 in pr-77'",
         )
         self.assertEqual(
             by_name["worker-2"].command,
-            "echo 'joined https://control-plane.pr-77.internal:6443 in pr-77'",
+            "echo 'joined https://lead-node.pr-77.internal:6443 in pr-77'",
         )
 
     @unittest.skipUnless(TEMPLATES_VARIABLE in os.environ, f"{TEMPLATES_VARIABLE} is not set: no starter template to read")
@@ -376,11 +481,12 @@ command = "echo 'joined https://${dns.control-plane}:6443 in ${stack}'"
                 cfg_path = Path(tmpdir) / "clona.toml"
                 cfg_path.write_text(SAMPLE_STACK_TOML, encoding="utf-8")
 
-                client = ClonaClient(server.endpoint, tenant="ten_acme")
+                client = ClonaClient("sk-test-key", endpoint=server.endpoint)
                 with client.stack_from_toml(
                     cfg_path,
                     name="ci-run-7",
                     poll_interval_secs=0.01,
+                    no_auto_stop=True,
                 ) as stack:
                     self.assertEqual(stack.stack, "ci-run-7")
                     self.assertEqual(stack.service_host("db"), "db.ci-run-7.internal")
@@ -399,7 +505,15 @@ command = "echo 'joined https://${dns.control-plane}:6443 in ${stack}'"
                 self.assertEqual(svc_order[2], "api")
                 self.assertEqual(set(svc_order[3:]), {"worker-1", "worker-2"})
 
+                self.assertEqual([rec["body"].get("auto_stop_ttl_secs", "") for rec in server.created], [None] * 5)
+
                 # Verify extra_hosts and startup commands forwarded.
+                db_rec = next(r for r in server.created if r["env"]["CLONA_SERVICE"] == "db")
+                self.assertEqual(db_rec["body"]["size"], "s-hm")
+                self.assertNotIn("auto_resize", db_rec["body"])
+                self.assertNotIn("vcpus", db_rec["body"])
+                self.assertNotIn("memory_mib", db_rec["body"])
+
                 api_rec = next(r for r in server.created if r["env"]["CLONA_SERVICE"] == "api")
                 self.assertEqual(
                     api_rec["body"]["extra_hosts"],
@@ -418,18 +532,491 @@ command = "echo 'joined https://${dns.control-plane}:6443 in ${stack}'"
         finally:
             server.close()
 
-    def test_stack_up_rolls_back_on_startup_command_failure(self) -> None:
+    def test_stack_up_rollback(self) -> None:
+        """A failed boot destroys the sandboxes this call made, never the stack that held the name."""
+        every_service = {"db", "cache", "api", "worker-1", "worker-2"}
+        conflict = (409, "conflict", None)
+        nothing_made = {"sandbox_created": False}
+        no_room, refused = (503, "unavailable", nothing_made), (500, "internal", nothing_made)
+        cases = [
+            ("startup command failed", set(), conflict, "systemctl is-active api", {"db", "cache", "api"}),
+            ("stack already up", every_service, conflict, None, set()),
+            ("later service held", {"api"}, conflict, None, {"db", "cache"}),
+            ("one replica held", {"worker-2"}, conflict, None, {"db", "cache", "api", "worker-1"}),
+            ("no room", {"api"}, no_room, None, {"db", "cache"}),
+            ("server error before the insert", {"api"}, refused, None, {"db", "cache"}),
+        ]
+        for label, held, held_error, failing_command, made in cases:
+            for rollback in (True, False):
+                with self.subTest(label, rollback=rollback):
+                    server = _MockStackControlServer()
+                    self.addCleanup(server.close)
+                    server.held_services = held
+                    server.held_error = held_error
+                    server.fail_exec_substr = failing_command
+                    client = ClonaClient("sk-test-key", endpoint=server.endpoint)
+
+                    with self.assertRaises(ClonaError) as ctx:
+                        client.stack_up(
+                            parse_stack_config(SAMPLE_STACK_TOML),
+                            name="live-stack",
+                            poll_interval_secs=0.01,
+                            rollback_on_error=rollback,
+                        )
+
+                    self.assertEqual(ctx.exception.code, "startup_failed" if failing_command else held_error[1])
+                    self.assertEqual({row["env"]["CLONA_SERVICE"] for row in server.created}, made)
+                    ids = {row["sandbox_id"] for row in server.created}
+                    self.assertEqual(set(server.destroyed_sandboxes), ids if rollback else set())
+                    self.assertNotIn("__notes__", vars(ctx.exception))
+                    self.assertEqual(server.destroyed_stacks, [])
+
+    def test_stack_up_auto_stop(self) -> None:
+        """Every sandbox of the stack gets the TTL asked for; a refused one creates nothing."""
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "clona.toml"
+            config.write_text(SAMPLE_STACK_TOML, encoding="utf-8")
+            for ttl, sent in ((7200, 7200), (None, "left out"), (59, None)):
+                with self.subTest(ttl=ttl):
+                    server = _MockStackControlServer()
+                    self.addCleanup(server.close)
+                    client = ClonaClient("sk-test-key", endpoint=server.endpoint)
+                    expected = contextlib.nullcontext()
+                    if sent is None:
+                        expected = self.assertRaises(InvalidArgumentError)
+
+                    with expected, client.stack_from_toml(config, poll_interval_secs=0.01, auto_stop_ttl_secs=ttl):
+                        pass
+
+                    asked = [rec["body"].get("auto_stop_ttl_secs", "left out") for rec in server.created]
+                    self.assertEqual(asked, [] if sent is None else [sent] * 5)
+
+    def test_stack_up_unanswered_create(self) -> None:
+        """A sandbox whose create has no known outcome is found by the label of its boot, and destroyed.
+
+        The exception names the call that lists one that starts later.
+        """
+        stack = parse_stack_config('[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.web]\nreplicas = 4\n')
+        cases = [
+            (None, None, True),
+            (None, None, False),
+            (200, None, True),
+            (503, None, True),
+            (None, (500, "internal", None), True),
+            (None, (503, "unavailable", None), True),
+            (None, (504, "timeout", {"other": 1}), True),
+        ]
+        for cut_status, lost_error, rollback in cases:
+            with self.subTest(cut_status=cut_status, lost_error=lost_error, rollback=rollback):
+                server = _MockStackControlServer()
+                self.addCleanup(server.close)
+                server.lost_service = "web-4"
+                server.cut_status = cut_status
+                server.lost_error = lost_error
+
+                with self.assertRaises(ClonaError) as ctx:
+                    ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(stack, rollback_on_error=rollback)
+
+                made = [row["sandbox_id"] for row in server.created]
+                self.assertTrue(made)
+                self.assertCountEqual(server.destroyed_sandboxes, made if rollback else [])
+                self.assertEqual(ctx.exception.code, lost_error[1] if lost_error else "transport")
+                self._assert_boot_note(server, ctx.exception)
+
+    def _assert_boot_note(self, server: _MockStackControlServer, error: BaseException) -> None:
+        boot_id = server.created[0]["body"]["labels"]["clona.boot.id"]
+        (note,) = error.__notes__
+        self.assertIn(f"`list_sandboxes(live=True, labels={{'clona.boot.id': '{boot_id}'}})`", note)
+
+    def _pool_exit_patch(self, server: _MockStackControlServer) -> contextlib.AbstractContextManager[Any]:
+        """A patch under which the mock holds its creates until the interrupted boot waits for its pool.
+
+        A SIGINT handler would let them go too early: the boot has not told its threads to stop yet.
+        """
+        exit_pool = ThreadPoolExecutor.__exit__
+
+        def interrupted_exit(pool: ThreadPoolExecutor, *error: Any) -> bool | None:
+            server.creates_released.set()
+            return exit_pool(pool, *error)
+
+        return mock.patch.object(ThreadPoolExecutor, "__exit__", interrupted_exit)
+
+    @unittest.skipUnless(hasattr(signal, "pthread_kill"), "needs a signal sent to a thread")
+    def test_stack_up_interrupted_unanswered_create(self) -> None:
+        """The interrupt of a boot has the note of its unanswered create."""
+        stack = parse_stack_config('[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.web]\n')
         server = _MockStackControlServer()
-        server.fail_exec_substr = "systemctl is-active api"
+        self.addCleanup(server.close)
+        server.interrupted_step = "create"
+        server.lost_service = "web"
+
+        with self._pool_exit_patch(server), self.assertRaises(KeyboardInterrupt) as ctx:
+            ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(stack)
+
+        self.assertEqual(server.destroyed_sandboxes, [row["sandbox_id"] for row in server.created])
+        self._assert_boot_note(server, ctx.exception)
+
+    @unittest.skipUnless(hasattr(signal, "pthread_kill"), "needs a signal sent to a thread")
+    def test_stack_up_second_interrupt(self) -> None:
+        """A second interrupt, while the pool waits for a create, still destroys its sandbox and has the note."""
+        stack = parse_stack_config('[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.web]\n')
+        server = _MockStackControlServer()
+        self.addCleanup(server.close)
+        # The create is answered once the boot has ended.
+        self.addCleanup(server.creates_released.set)
+        server.interrupted_step = "create"
+
+        with (
+            mock.patch.object(ThreadPoolExecutor, "__exit__", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt) as ctx,
+        ):
+            ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(stack)
+
+        self.assertFalse(server.creates_released.is_set())
+        self.assertEqual(server.destroyed_sandboxes, [row["sandbox_id"] for row in server.created])
+        self._assert_boot_note(server, ctx.exception)
+
+    @unittest.skipUnless(hasattr(signal, "pthread_kill"), "needs a signal sent to a thread")
+    def test_stack_up_late_create(self) -> None:
+        """A create that control stores and answers after the end of the rollback still has its sandbox destroyed."""
+        stack = parse_stack_config('[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.web]\n')
+        for rollback in (True, False):
+            with self.subTest(rollback=rollback):
+                server = _MockStackControlServer()
+                self.addCleanup(server.close)
+                self.addCleanup(server.creates_released.set)
+                server.interrupted_step = "receive"
+                pools: list[ThreadPoolExecutor] = []
+
+                def interrupted_exit(pool: ThreadPoolExecutor, *_: object, pools: list[Any] = pools) -> None:
+                    pools.append(pool)
+                    raise KeyboardInterrupt
+
+                with (
+                    mock.patch.object(ThreadPoolExecutor, "__exit__", interrupted_exit),
+                    self.assertRaises(KeyboardInterrupt) as ctx,
+                ):
+                    ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(stack, rollback_on_error=rollback)
+                self.assertEqual(server.created, [])
+                server.creates_released.set()
+                pools[0].shutdown(wait=True)
+
+                (made,) = [row["sandbox_id"] for row in server.created]
+                self.assertEqual(server.destroyed_sandboxes, [made] if rollback else [])
+                self._assert_boot_note(server, ctx.exception)
+
+    def test_stack_up_interrupted_lookup(self) -> None:
+        """An interrupt of the rollback leaves the note on the error that started it."""
+        stack = parse_stack_config('[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.web]\n')
+        server = _MockStackControlServer()
+        self.addCleanup(server.close)
+        server.lost_service = "web"
+
+        with (
+            mock.patch.object(ClonaClient, "list_sandboxes", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt) as ctx,
+        ):
+            ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(stack)
+
+        self._assert_boot_note(server, ctx.exception.__context__)
+
+    def test_stack_up_interrupted_destroy(self) -> None:
+        """The next rollback destroys a sandbox whose destroy was interrupted. After the last one, the error has a note."""
+        destroy = ClonaClient.destroy_sandbox
+        for count in (1, 2):
+            with self.subTest(interrupts=count):
+                server = _MockStackControlServer()
+                self.addCleanup(server.close)
+                server.held_services = {"api"}
+                interrupts = [KeyboardInterrupt() for _ in range(count)]
+
+                def interrupted_destroy(client: ClonaClient, sandbox_id: str, interrupts: Any = interrupts) -> object:
+                    if interrupts:
+                        raise interrupts.pop()
+                    return destroy(client, sandbox_id)
+
+                with (
+                    mock.patch.object(ClonaClient, "destroy_sandbox", interrupted_destroy),
+                    self.assertRaises(KeyboardInterrupt) as ctx,
+                ):
+                    ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(
+                        parse_stack_config(SAMPLE_STACK_TOML), poll_interval_secs=0.01
+                    )
+
+                made = [row["sandbox_id"] for row in server.created]
+                self.assertEqual(len(made), 2)
+                self.assertCountEqual(server.destroyed_sandboxes, made if count == 1 else [])
+                if count == 1:
+                    self.assertNotIn("__notes__", vars(ctx.exception))
+                else:
+                    self._assert_boot_note(server, ctx.exception.__context__)
+
+    def test_stack_up_failed_destroy(self) -> None:
+        """A failed destroy is tried once more, then the error has a note. One already gone counts as destroyed.
+
+        An unanswered create beside it adds no second note.
+        """
+        for lost, failures, status, code, destroyed, has_note in (
+            (None, 2, 503, "unavailable", 2, False),
+            (None, 4, 503, "unavailable", 0, True),
+            (None, 2, 404, "not_found", 0, False),
+            ("cache", 9, 503, "unavailable", 0, True),
+        ):
+            with self.subTest(lost=lost, code=code, failures=failures):
+                server = _MockStackControlServer()
+                self.addCleanup(server.close)
+                server.held_services = {"api"}
+                server.lost_service = lost
+                server.failed_destroys = failures
+                server.destroy_error = (status, code, None)
+
+                with self.assertRaises(ClonaError) as ctx:
+                    ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(
+                        parse_stack_config(SAMPLE_STACK_TOML), poll_interval_secs=0.01
+                    )
+
+                self.assertEqual(ctx.exception.code, "transport" if lost else "conflict")
+                self.assertEqual(len(server.destroyed_sandboxes), destroyed)
+                if has_note:
+                    self._assert_boot_note(server, ctx.exception)
+                else:
+                    self.assertNotIn("__notes__", vars(ctx.exception))
+
+    def test_stack_up_interrupted_submit(self) -> None:
+        """An interrupt while a wave is submitted creates nothing: its thread may be unknown to the pool."""
+        server = _MockStackControlServer()
+        self.addCleanup(server.close)
+        submit = ThreadPoolExecutor.submit
+
+        def interrupted_submit(pool: ThreadPoolExecutor, *args: Any) -> Future[Any]:
+            submit(pool, *args)
+            server.create_received.wait(0.5)
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch.object(ThreadPoolExecutor, "submit", interrupted_submit),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            ClonaClient("sk-test-key", endpoint=server.endpoint).stack_up(parse_stack_config(SAMPLE_STACK_TOML))
+
+        self.assertEqual(server.created, [])
+
+    @unittest.skipUnless(hasattr(signal, "pthread_kill"), "needs a signal sent to a thread")
+    def test_stack_up_interrupt(self) -> None:
+        """An interrupted boot destroys the sandboxes this call made, the one being created included."""
+        stack = parse_stack_config(
+            '[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.web]\nreplicas = 9\ncommand = "serve"\n'
+        )
+        cases = [("create", True), ("poll", True), ("exec", True), ("create", False), ("poll", False)]
+        for step, rollback in cases:
+            with self.subTest(step, rollback=rollback):
+                server = _MockStackControlServer()
+                self.addCleanup(server.close)
+                server.interrupted_step = step
+                client = ClonaClient("sk-test-key", endpoint=server.endpoint)
+                started = time.monotonic()
+
+                with self._pool_exit_patch(server), self.assertRaises(KeyboardInterrupt) as ctx:
+                    client.stack_up(
+                        stack,
+                        timeout_secs=10,
+                        poll_interval_secs=0.01,
+                        rollback_on_error=rollback,
+                    )
+
+                self.assertLess(time.monotonic() - started, 5)
+                made = [row["sandbox_id"] for row in server.created]
+                self.assertIn(len(made), range(1, 9), "the ninth service waits for a thread")
+                self.assertCountEqual(server.destroyed_sandboxes, made if rollback else [])
+                self.assertEqual(bool(server.execs), step == "exec")
+                self.assertNotIn("__notes__", vars(ctx.exception))
+
+    def test_rejected_keys_and_sizes(self) -> None:
+        cases = [
+            (
+                "legacy_stack_vcpus",
+                '[stack]\nname = "legacy-dev"\nvcpus = 4\n[services.api]\nimage = "ubuntu"\n',
+                "stack.vcpus",
+            ),
+            (
+                "legacy_service_memory_mib",
+                '[stack]\nname = "legacy-svc"\n[services.api]\nimage = "ubuntu"\nmemory_mib = 4096\n',
+                "services.api.memory_mib",
+            ),
+            (
+                "stack_auto_resize_max",
+                '[stack]\nname = "auto-resize"\nauto_resize_max = "l"\n[services.api]\nsize = "m"\n',
+                "stack.auto_resize_max",
+            ),
+            (
+                "service_auto_resize_max",
+                '[stack]\nname = "auto-resize"\n[services.api]\nsize = "m"\nauto_resize_max = "l"\n',
+                "services.api.auto_resize_max",
+            ),
+            (
+                "invalid_stack_size_xs",
+                '[stack]\nname = "bad-size"\nsize = "xs"\n[services.api]\nimage = "ubuntu"\n',
+                "stack.size",
+            ),
+            (
+                "unknown_stack_key",
+                '[stack]\nname = "app-dev"\n[stack.labels]\nteam = "a"\n[services.api]\n',
+                "stack.labels is not supported",
+            ),
+            (
+                "stack_services_key",
+                '[stack]\nname = "app-dev"\nservices = 1\n[services.api]\n',
+                "stack.services is not supported",
+            ),
+            (
+                "unknown_service_key",
+                '[stack]\nname = "app-dev"\n[services.api]\nlabels = {team = "a"}\n',
+                "services.api.labels is not supported",
+            ),
+            (
+                "service_name_key",
+                '[stack]\nname = "app-dev"\n[services.api]\nname = "web"\n',
+                "services.api.name is not supported",
+            ),
+            (
+                "dns_filter_table",
+                '[dns_filter]\nenabled = true\n[stack]\nname = "app-dev"\n[services.api]\n',
+                "[dns_filter] is not supported",
+            ),
+        ]
+        for label, raw_toml, expected_field in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(InvalidArgumentError) as ctx:
+                    parse_stack_config(raw_toml)
+                self.assertIn(expected_field, str(ctx.exception))
+
+    def test_cpu_features(self) -> None:
+        raw = """
+[stack]
+name = "features"
+cpu_features = ["avx512"]
+
+[services.db]
+image = "postgres-16"
+
+[services.api]
+image = "ubuntu24"
+cpu_features = ["avx2", "aes"]
+
+[services.web]
+image = "ubuntu24"
+cpu_features = []
+"""
+        server = _MockStackControlServer()
         try:
-            cfg = parse_stack_config(SAMPLE_STACK_TOML)
-            client = ClonaClient(server.endpoint, tenant="ten_acme")
-            with self.assertRaises(ClonaError) as ctx:
-                client.stack_up(cfg, name="broken-stack", poll_interval_secs=0.01)
-            self.assertEqual(ctx.exception.code, "startup_failed")
-            self.assertEqual(server.destroyed_stacks, ["broken-stack"])
+            client = ClonaClient("sk-test-key", endpoint=server.endpoint)
+            client.stack_up(parse_stack_config(raw), poll_interval_secs=0.01)
+            created = {
+                rec["env"]["CLONA_SERVICE"]: rec["body"]["cpu_features"] for rec in server.created
+            }
         finally:
             server.close()
+        self.assertEqual(created, {"db": ["avx512"], "api": ["avx2", "aes"], "web": []})
+
+        service = '\n[services.api]\nimage = "ubuntu24"\n'
+        sandbox = '\n[sandbox]\ncpu_features = ["aes"]\n'
+        for own, expected in (("", ("aes",)), ("cpu_features = []", ()), ('cpu_features = ["amx"]', ("amx",))):
+            with self.subTest(stack=own):
+                plan = parse_stack_config(f'[stack]\nname = "s"\n{own}{service}{sandbox}').resolve()
+                self.assertEqual(plan.waves[0][0].cpu_features, expected)
+
+        arm = '\n[sandbox]\narch = "aarch64"\ncpu_features = ["sve2"]\n'
+        for own, expected in (
+            ("", ("aarch64", ("sve2",))),
+            ('cpu_features = ["sve"]', ("aarch64", ("sve",))),
+            ('arch = "x86_64"\ncpu_features = ["avx2"]', ("x86_64", ("avx2",))),
+        ):
+            with self.subTest(arm_sandbox=own):
+                plan = parse_stack_config(f'[stack]\nname = "s"\n{own}{service}{arm}').resolve()
+                resolved = plan.waves[0][0]
+                self.assertEqual((resolved.arch, resolved.cpu_features), expected)
+
+        bad = (
+            (f'[stack]\nname = "s"{service}[sandbox]\narch = "riscv"\n', "sandbox.arch"),
+            (f'[stack]\nname = "s"{service}[sandbox]\ncpu_features = "aes"\n', "sandbox.cpu_features"),
+            (f'[stack]\nname = "s"\ncpu_features = "avx512"{service}', "stack.cpu_features"),
+            (f'[stack]\nname = "s"{service}cpu_features = [1]\n', "services.api.cpu_features"),
+        )
+        for toml, field in bad:
+            with self.subTest(field=field), self.assertRaisesRegex(InvalidArgumentError, field):
+                parse_stack_config(toml)
+
+    def test_cli_tables(self) -> None:
+        """What only the CLI reads in `clona.toml` does not stop a stack from loading."""
+        config = parse_stack_config(
+            '[sandbox]\nimage = "ubuntu"\n[worktree]\nenabled = true\n[stack]\nname = "app-dev"\n[services.api]\n'
+        )
+
+        self.assertEqual(set(config.services), {"api"})
+
+    def test_arch_inheritance_forwarding_and_rejection(self) -> None:
+        """Stack arch is inherited by services, overridden per service, normalized, forwarded, and validated."""
+        raw = """
+[stack]
+name = "multi-arch"
+arch = "arm64"
+
+[services.db]
+image = "postgres-16"
+
+[services.api]
+image = "ubuntu24"
+arch = "amd64"
+depends_on = ["db"]
+"""
+        cfg = parse_stack_config(raw)
+        plan = cfg.resolve()
+        by_name = {svc.name: svc for svc in plan.services}
+        self.assertEqual(cfg.arch, "aarch64")
+        self.assertEqual(by_name["db"].arch, "aarch64")
+        self.assertEqual(by_name["api"].arch, "x86_64")
+
+        server = _MockStackControlServer()
+        try:
+            client = ClonaClient("sk-test-key", endpoint=server.endpoint)
+            client.stack_up(cfg, poll_interval_secs=0.01)
+
+            created_by_service = {
+                rec["env"]["CLONA_SERVICE"]: rec["body"] for rec in server.created
+            }
+            self.assertEqual(created_by_service["db"]["arch"], "aarch64")
+            self.assertEqual(created_by_service["api"]["arch"], "x86_64")
+        finally:
+            server.close()
+
+        no_arch_cfg = parse_stack_config(
+            '[stack]\nname = "default-arch"\n[services.web]\nimage = "ubuntu24"\n'
+        )
+        server_plain = _MockStackControlServer()
+        try:
+            client = ClonaClient("sk-test-key", endpoint=server_plain.endpoint)
+            client.stack_up(no_arch_cfg, poll_interval_secs=0.01)
+
+            self.assertNotIn("arch", server_plain.created[0]["body"])
+        finally:
+            server_plain.close()
+
+        bad_cases: tuple[tuple[str, str, str], ...] = (
+            (
+                "invalid_stack_arch",
+                '[stack]\nname = "bad-arch"\narch = "riscv64"\n[services.api]\nimage = "ubuntu24"\n',
+                "stack.arch",
+            ),
+            (
+                "invalid_service_arch",
+                '[stack]\nname = "bad-svc-arch"\n[services.api]\nimage = "ubuntu24"\narch = "mips"\n',
+                "services.api.arch",
+            ),
+        )
+        for label, bad_toml, expected_field in bad_cases:
+            with self.subTest(label=label), self.assertRaises(InvalidArgumentError) as ctx:
+                parse_stack_config(bad_toml)
+            self.assertIn(expected_field, str(ctx.exception))
 
 
 if __name__ == "__main__":

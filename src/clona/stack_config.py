@@ -6,12 +6,20 @@ import ipaddress
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from clona.errors import InvalidArgumentError
-from clona.models import ExecResult, Sandbox
+from clona.models import (
+    VM_SIZE_ORDER,
+    CanonicalCpuArch,
+    ExecResult,
+    Sandbox,
+    check_cpu_features,
+    normalize_cpu_arch,
+    normalize_vm_size,
+)
 
 DEFAULT_STACK_IMAGE = "ci-runner"
 MAX_REPLICAS = 16
@@ -116,20 +124,63 @@ def _parse_optional_str(raw: Any, field_name: str) -> str | None:
     return raw.strip()
 
 
+def _parse_optional_vm_size(raw: Any, field_name: str) -> str | None:
+    parsed = _parse_optional_str(raw, field_name)
+    if parsed is None:
+        return None
+    return normalize_vm_size(parsed, field_name=field_name)
+
+
+def _parse_optional_cpu_arch(raw: Any, field_name: str) -> CanonicalCpuArch | None:
+    parsed = _parse_optional_str(raw, field_name)
+    if parsed is None:
+        return None
+    return normalize_cpu_arch(parsed, field_name=field_name)
+
+
+def _parse_optional_cpu_features(raw: Any, field_name: str) -> tuple[str, ...] | None:
+    return None if raw is None else check_cpu_features(raw, field_name=field_name)
+
+
+def _reject_unsupported_compute_keys(tbl: Mapping[str, Any], section: str) -> None:
+    for key in ("vcpus", "memory_mib"):
+        if key in tbl:
+            expected = ", ".join(VM_SIZE_ORDER)
+            raise InvalidArgumentError(
+                f"{section}.{key} is no longer supported; use {section}.size ({expected})",
+                code="invalid_argument",
+            )
+    if "auto_resize_max" in tbl:
+        raise InvalidArgumentError(
+            f"{section}.auto_resize_max: auto-resize is not available yet; choose the size you need with {section}.size",
+            code="invalid_argument",
+        )
+
+
+def _reject_unknown_keys(tbl: Mapping[str, Any], section: str, known: set[str]) -> None:
+    for key in tbl:
+        if key not in known:
+            raise InvalidArgumentError(
+                f"{section}.{key} is not supported; use one of {', '.join(sorted(known))}",
+                code="invalid_argument",
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class StackServiceSpec:
     """Raw service declaration parsed from ``[services.<name>]`` in ``clona.toml``."""
 
     name: str
     image: str | None = None
-    vcpus: int | None = None
-    memory_mib: int | None = None
+    size: str | None = None
     snapshot: str | None = None
     replicas: int = 1
     depends_on: tuple[str, ...] = ()
     hosts: Mapping[str, str] = field(default_factory=dict)
     env: Mapping[str, str] = field(default_factory=dict)
     command: str | None = None
+    arch: CanonicalCpuArch | None = None
+    cpu_features: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,12 +191,13 @@ class ResolvedServiceSpec:
     template_service: str
     dns_host: str
     image: str
-    vcpus: int | None = None
-    memory_mib: int | None = None
+    size: str | None = None
     snapshot: str | None = None
     hosts: Mapping[str, str] = field(default_factory=dict)
     env: Mapping[str, str] = field(default_factory=dict)
     command: str | None = None
+    arch: CanonicalCpuArch | None = None
+    cpu_features: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,11 +248,12 @@ class StackConfig:
 
     name: str
     image: str | None = None
-    vcpus: int | None = None
-    memory_mib: int | None = None
+    size: str | None = None
     hosts: Mapping[str, str] = field(default_factory=dict)
     env: Mapping[str, str] = field(default_factory=dict)
     services: Mapping[str, StackServiceSpec] = field(default_factory=dict)
+    arch: CanonicalCpuArch | None = None
+    cpu_features: tuple[str, ...] | None = None
 
     def topological_waves(self) -> tuple[tuple[str, ...], ...]:
         """Returns deterministic parallel boot waves of service template names.
@@ -313,10 +366,11 @@ class StackConfig:
                 }
 
                 effective_image = spec.image or self.image or DEFAULT_STACK_IMAGE
-                effective_vcpus = spec.vcpus if spec.vcpus is not None else self.vcpus
-                effective_memory = (
-                    spec.memory_mib if spec.memory_mib is not None else self.memory_mib
+                effective_arch = spec.arch if spec.arch is not None else self.arch
+                effective_cpu_features = (
+                    spec.cpu_features if spec.cpu_features is not None else self.cpu_features
                 )
+                effective_size = spec.size if spec.size is not None else self.size
                 interpolated_command = (
                     _interpolate_template_string(
                         spec.command,
@@ -335,12 +389,13 @@ class StackConfig:
                             template_service=svc_name,
                             dns_host=f"{inst_name}.{effective_stack}.internal",
                             image=effective_image,
-                            vcpus=effective_vcpus,
-                            memory_mib=effective_memory,
+                            size=effective_size,
                             snapshot=spec.snapshot,
                             hosts=dict(merged_hosts),
                             env=dict(interpolated_env),
                             command=interpolated_command,
+                            arch=effective_arch,
+                            cpu_features=effective_cpu_features,
                         )
                     )
             resolved_waves.append(tuple(wave_instances))
@@ -415,6 +470,9 @@ def parse_stack_config(toml_text: str) -> StackConfig:
             code="invalid_argument",
         ) from exc
 
+    if "dns_filter" in doc:
+        # The CLI applies this table to a stack. Its other top-level tables do not concern one.
+        raise InvalidArgumentError("[dns_filter] is not supported", code="invalid_argument")
     stack_tbl = doc.get("stack")
     if not isinstance(stack_tbl, Mapping):
         raise InvalidArgumentError(
@@ -428,14 +486,23 @@ def parse_stack_config(toml_text: str) -> StackConfig:
             "stack.name must be a non-empty string",
             code="invalid_argument",
         )
+    _reject_unsupported_compute_keys(stack_tbl, "stack")
+    _reject_unknown_keys(stack_tbl, "stack", {item.name for item in fields(StackConfig)} - {"services"})
     stack_name = _validate_dns_label("stack.name", raw_name)
     stack_image = _parse_optional_str(stack_tbl.get("image"), "stack.image")
-    stack_vcpus = _parse_optional_positive_int(stack_tbl.get("vcpus"), "stack.vcpus", min_value=1)
-    stack_memory = _parse_optional_positive_int(
-        stack_tbl.get("memory_mib"),
-        "stack.memory_mib",
-        min_value=128,
+    stack_arch = _parse_optional_cpu_arch(stack_tbl.get("arch"), "stack.arch")
+    stack_cpu_features = _parse_optional_cpu_features(
+        stack_tbl.get("cpu_features"), "stack.cpu_features"
     )
+    sandbox_tbl = doc.get("sandbox")
+    if isinstance(sandbox_tbl, Mapping):
+        if stack_arch is None:
+            stack_arch = _parse_optional_cpu_arch(sandbox_tbl.get("arch"), "sandbox.arch")
+        if stack_cpu_features is None:
+            stack_cpu_features = _parse_optional_cpu_features(
+                sandbox_tbl.get("cpu_features"), "sandbox.cpu_features"
+            )
+    stack_size = _parse_optional_vm_size(stack_tbl.get("size"), "stack.size")
     stack_hosts = _validate_extra_hosts(
         _parse_str_map(stack_tbl.get("hosts"), "stack.hosts"),
         "stack.hosts",
@@ -450,6 +517,7 @@ def parse_stack_config(toml_text: str) -> StackConfig:
         )
 
     services: dict[str, StackServiceSpec] = {}
+    service_keys = {item.name for item in fields(StackServiceSpec)} - {"name"}
     for raw_svc_name, raw_svc_cfg in services_tbl.items():
         if not isinstance(raw_svc_name, str):
             raise InvalidArgumentError(
@@ -488,19 +556,12 @@ def parse_stack_config(toml_text: str) -> StackConfig:
         )
         svc_env = _parse_str_map(raw_svc_cfg.get("env"), f"services.{svc_name}.env")
 
+        _reject_unsupported_compute_keys(raw_svc_cfg, f"services.{svc_name}")
+        _reject_unknown_keys(raw_svc_cfg, f"services.{svc_name}", service_keys)
         services[svc_name] = StackServiceSpec(
             name=svc_name,
             image=_parse_optional_str(raw_svc_cfg.get("image"), f"services.{svc_name}.image"),
-            vcpus=_parse_optional_positive_int(
-                raw_svc_cfg.get("vcpus"),
-                f"services.{svc_name}.vcpus",
-                min_value=1,
-            ),
-            memory_mib=_parse_optional_positive_int(
-                raw_svc_cfg.get("memory_mib"),
-                f"services.{svc_name}.memory_mib",
-                min_value=128,
-            ),
+            size=_parse_optional_vm_size(raw_svc_cfg.get("size"), f"services.{svc_name}.size"),
             snapshot=_parse_optional_str(
                 raw_svc_cfg.get("snapshot"),
                 f"services.{svc_name}.snapshot",
@@ -513,16 +574,25 @@ def parse_stack_config(toml_text: str) -> StackConfig:
                 raw_svc_cfg.get("command"),
                 f"services.{svc_name}.command",
             ),
+            arch=_parse_optional_cpu_arch(
+                raw_svc_cfg.get("arch"),
+                f"services.{svc_name}.arch",
+            ),
+            cpu_features=_parse_optional_cpu_features(
+                raw_svc_cfg.get("cpu_features"),
+                f"services.{svc_name}.cpu_features",
+            ),
         )
 
     cfg = StackConfig(
         name=stack_name,
         image=stack_image,
-        vcpus=stack_vcpus,
-        memory_mib=stack_memory,
+        size=stack_size,
         hosts=stack_hosts,
         env=stack_env,
         services=services,
+        arch=stack_arch,
+        cpu_features=stack_cpu_features,
     )
     # Eagerly validate dependency graph and interpolation rules on parse.
     cfg.resolve()

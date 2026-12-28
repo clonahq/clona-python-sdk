@@ -1,6 +1,6 @@
 name: Tests
 
-# Offline: live control-plane tests skip without CLONA_TEST_ENDPOINT.
+# Offline: live tests skip without CLONA_TEST_API_KEY.
 
 on:
   push:

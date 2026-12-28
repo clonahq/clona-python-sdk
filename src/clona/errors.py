@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 
 class ClonaError(Exception):
-    """Base error raised for all Clona API and transport failures."""
+    """Base error raised for all Clona API and transport failures.
+
+    ``details`` holds what the API adds to an error, such as the ``snapshot_id`` of a snapshot still being made.
+    """
 
     def __init__(
         self,
@@ -13,12 +19,14 @@ class ClonaError(Exception):
         code: str = "internal",
         retryable: bool = False,
         status_code: int | None = None,
+        details: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
         self.status_code = status_code
+        self.details: dict[str, Any] = {} if details is None else dict(details)
 
     def __repr__(self) -> str:
         return (
@@ -28,7 +36,7 @@ class ClonaError(Exception):
 
 
 class NotFoundError(ClonaError):
-    """Resource does not exist or belongs to another tenant (cross-tenant equivalent)."""
+    """Resource does not exist or belongs to another account."""
 
 
 class InvalidArgumentError(ClonaError):
@@ -36,7 +44,7 @@ class InvalidArgumentError(ClonaError):
 
 
 class UnauthenticatedError(ClonaError):
-    """Caller identity or tenant header was missing or invalid."""
+    """The API key is missing or invalid."""
 
 
 class PermissionDeniedError(ClonaError):
@@ -48,7 +56,7 @@ class ConflictError(ClonaError):
 
 
 class QuotaExceededError(ClonaError):
-    """Tenant or project quota or rate limit exceeded."""
+    """Quota or rate limit exceeded."""
 
 
 class TimeoutError(ClonaError):  # noqa: A001 - mirrors canonical wire code `timeout`
@@ -75,6 +83,7 @@ _WIRE_CODE_TO_ERROR: dict[str, type[ClonaError]] = {
     "unauthenticated": UnauthenticatedError,
     "permission_denied": PermissionDeniedError,
     "conflict": ConflictError,
+    "snapshot_changes_too_large": ConflictError,
     "quota_exceeded": QuotaExceededError,
     "timeout": TimeoutError,
     "unavailable": UnavailableError,
@@ -88,6 +97,7 @@ def error_from_wire(
     *,
     retryable: bool = False,
     status_code: int | None = None,
+    details: Mapping[str, Any] | None = None,
 ) -> ClonaError:
     """Maps a Clona wire ``ProtocolErrorCode`` string into a typed ``ClonaError``."""
     error_cls = _WIRE_CODE_TO_ERROR.get(code, ClonaError)
@@ -96,4 +106,5 @@ def error_from_wire(
         code=code,
         retryable=retryable,
         status_code=status_code,
+        details=details,
     )
