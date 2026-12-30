@@ -6,7 +6,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, Literal, TypeVar
 
-from clona.errors import InvalidArgumentError, TransportError
+from clona.errors import (
+    ClonaError,
+    InvalidArgumentError,
+    TransportError,
+    error_from_wire,
+)
 
 T = TypeVar("T")
 
@@ -81,6 +86,14 @@ def _require_list(data: Mapping[str, Any], key: str) -> list[Any]:
     return val
 
 
+def parse_object_list(data: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
+    """Extracts a required list of objects from a wire response object."""
+    val = _require_list(data, key)
+    if not all(isinstance(item, Mapping) for item in val):
+        raise TransportError(f"invalid entry in list field: {key}", code="transport")
+    return val
+
+
 @dataclass(frozen=True, slots=True)
 class WireError:
     """Serialized error body embedded in a Clona response envelope."""
@@ -98,6 +111,12 @@ class WireError:
             message=_require_str(data, "message"),
             retryable=bool(data.get("retryable", False)),
             details=details if isinstance(details, Mapping) else None,
+        )
+
+    def to_error(self, *, status_code: int | None = None) -> ClonaError:
+        """The exception that this error is raised as."""
+        return error_from_wire(
+            self.code, self.message, retryable=self.retryable, status_code=status_code, details=self.details
         )
 
 
@@ -195,6 +214,11 @@ def normalize_cpu_arch(arch: str, *, field_name: str = "arch") -> CanonicalCpuAr
     return canonical
 
 
+def internal_host(service: str, stack: str) -> str:
+    """The private DNS hostname of ``service`` in ``stack``."""
+    return f"{service}.{stack}.internal"
+
+
 def normalize_vm_size(size: str, *, field_name: str = "size") -> str:
     """Normalizes and validates a canonical VM size token against ``VALID_VM_SIZES``."""
     cleaned = size.strip().lower()
@@ -245,7 +269,8 @@ class StopFailure:
     """A stop that could not save its sandbox, which keeps running. Only ``get_sandbox`` reports it, for
     a limited time.
 
-    ``at_secs`` is the time of the last failure for ``save_failed``.
+    ``at_secs`` is the time of the last failure for the code ``save_failed``, and of the first refusal in a row for any
+    other code.
     """
 
     code: str
@@ -283,6 +308,7 @@ class Sandbox:
     arch: str | None = None
     last_stop_failure: StopFailure | None = None
     cpu_features: tuple[str, ...] = ()
+    expires_at_secs: int | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Sandbox:
@@ -315,6 +341,7 @@ class Sandbox:
                 StopFailure.from_dict(failure) if isinstance(failure, Mapping) else None
             ),
             cpu_features=_optional_str_tuple(data, "cpu_features"),
+            expires_at_secs=_optional_int(data, "expires_at_secs"),
         )
 
 
@@ -514,6 +541,11 @@ class ExecResult:
     stdout_truncated: bool = False
     stderr_truncated: bool = False
 
+    @property
+    def has_failed(self) -> bool:
+        """Whether the command ended with another exit code than ``0``, or at its time limit."""
+        return self.exit_code != 0 or self.timed_out
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExecResult:
         return cls(
@@ -573,17 +605,11 @@ class ProcessListResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ProcessListResult:
-        raw_procs = _require_list(data, "processes")
-        processes: list[SandboxProcess] = []
-        for item in raw_procs:
-            if not isinstance(item, Mapping):
-                raise TransportError("invalid process entry in processes list", code="transport")
-            processes.append(SandboxProcess.from_dict(item))
         return cls(
             sandbox_id=_require_str(data, "sandbox_id"),
             total_memory_kib=_require_int(data, "total_memory_kib"),
             uptime_secs=_require_int(data, "uptime_secs"),
-            processes=tuple(processes),
+            processes=tuple(SandboxProcess.from_dict(item) for item in parse_object_list(data, "processes")),
         )
 
 
@@ -623,11 +649,10 @@ class ForkResult:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ForkResult:
-        raw_sandboxes = _require_list(data, "sandboxes")
         return cls(
             parent_sandbox_id=_require_str(data, "parent_sandbox_id"),
             snapshot_id=_require_str(data, "snapshot_id"),
-            sandboxes=tuple(Sandbox.from_dict(item) for item in raw_sandboxes),
+            sandboxes=tuple(Sandbox.from_dict(item) for item in parse_object_list(data, "sandboxes")),
         )
 
 
@@ -684,10 +709,9 @@ class StackSummary:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StackSummary:
-        raw_services = _require_list(data, "services")
         return cls(
             stack=_require_str(data, "stack"),
-            services=tuple(StackService.from_dict(item) for item in raw_services),
+            services=tuple(StackService.from_dict(item) for item in parse_object_list(data, "services")),
         )
 
 
@@ -717,10 +741,9 @@ class StackSnapshot:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StackSnapshot:
-        raw_snaps = _require_list(data, "snapshots")
         return cls(
             stack=_require_str(data, "stack"),
-            snapshots=tuple(StackSnapshotEntry.from_dict(item) for item in raw_snaps),
+            snapshots=tuple(StackSnapshotEntry.from_dict(item) for item in parse_object_list(data, "snapshots")),
         )
 
 
@@ -755,13 +778,16 @@ class StackForkResult:
     target_stack: str
     services: tuple[StackForkService, ...]
 
+    def service_host(self, service: str) -> str:
+        """Returns the private DNS hostname ``<service>.<target_stack>.internal``."""
+        return internal_host(service, self.target_stack)
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> StackForkResult:
-        raw_services = _require_list(data, "services")
         return cls(
             source_stack=_require_str(data, "source_stack"),
             target_stack=_require_str(data, "target_stack"),
-            services=tuple(StackForkService.from_dict(item) for item in raw_services),
+            services=tuple(StackForkService.from_dict(item) for item in parse_object_list(data, "services")),
         )
 
 
@@ -818,14 +844,16 @@ class RunnerPool:
         )
 
     @classmethod
+    def from_answer(cls, data: Mapping[str, Any]) -> RunnerPool:
+        """The pool in the answer of a call that writes one."""
+        return cls.from_dict(_require_mapping(data, "pool"))
+
+    @classmethod
     def list_from_dict(cls, data: Mapping[str, Any]) -> list[RunnerPool]:
-        raw = data.get("pools")
-        if not isinstance(raw, list):
-            raise TransportError("missing pools list", code="transport")
         reasons = _optional_str_map(data, "not_starting_reasons")
         return [
             cls.from_dict({**item, "not_starting_reason": reasons.get(str(item.get("pool_name")))})
-            for item in raw
+            for item in parse_object_list(data, "pools")
         ]
 
 

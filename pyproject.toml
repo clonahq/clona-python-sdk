@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clona"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zero-dependency Python SDK for the Clona isolated Linux sandbox API"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,7 +27,11 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+# httpx 1.0 changes the interface that the transport uses. httpx itself needs anyio, which the client uses too: before
+# 4.16, a request that is cancelled as its connection opens leaves the connection open.
+async = ["httpx>=0.28,<1", "anyio>=4.16,<5"]
 dev = [
+    "clona[async]",
     "pytest>=8.0",
     "ruff>=0.8",
 ]

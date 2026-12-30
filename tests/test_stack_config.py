@@ -25,6 +25,7 @@ if str(SDK_SRC) not in sys.path:
 from clona import (  # noqa: E402
     ClonaClient,
     ClonaError,
+    CommandFailedError,
     InvalidArgumentError,
     load_stack_config,
     parse_stack_config,
@@ -92,6 +93,8 @@ class _MockStackControlServer:
         self.interrupted_step: str | None = None
         self.interrupted = False
         self.lost_service: str | None = None
+        # What the reads of a sandbox answer first: a status, or the status code of an error.
+        self.reads: list[str | int] = []
         self.cut_status: int | None = None
         # The status, code and details of an error: that of a held service, and of the lost one in place of a cut.
         self.held_error: tuple[int, str, dict[str, Any] | None] = (409, "conflict", None)
@@ -263,9 +266,14 @@ class _MockStackControlServer:
                     sbx_id = path.split("/")[3]
                     interrupted = self._interrupt("poll")
                     with parent.lock:
+                        read = parent.reads.pop(0) if parent.reads else "running"
+                    if isinstance(read, int):
+                        self._send_error(read, "unavailable", None)
+                        return
+                    with parent.lock:
                         rec = parent._sandboxes[sbx_id]
                         rec["polls"] += 1
-                        rec["status"] = "restoring" if interrupted else "running"
+                        rec["status"] = "restoring" if interrupted else read
                         payload = {
                             "sandbox_id": rec["sandbox_id"],
                             "tenant_id": rec["tenant_id"],
@@ -440,23 +448,23 @@ name = "bad-host"
 [stack]
 name = "k8s-dev"
 
-[services.lead-node]
+[services.control-plane]
 image = "ci-runner"
 
 [services.worker]
-depends_on = ["lead-node"]
+depends_on = ["control-plane"]
 replicas = 2
-command = "echo 'joined https://${dns.lead-node}:6443 in ${stack}'"
+command = "echo 'joined https://${dns.control-plane}:6443 in ${stack}'"
 """
         plan = parse_stack_config(raw).resolve(stack_name="pr-77")
         by_name = {s.name: s for s in plan.services}
         self.assertEqual(
             by_name["worker-1"].command,
-            "echo 'joined https://lead-node.pr-77.internal:6443 in pr-77'",
+            "echo 'joined https://control-plane.pr-77.internal:6443 in pr-77'",
         )
         self.assertEqual(
             by_name["worker-2"].command,
-            "echo 'joined https://lead-node.pr-77.internal:6443 in pr-77'",
+            "echo 'joined https://control-plane.pr-77.internal:6443 in pr-77'",
         )
 
     @unittest.skipUnless(TEMPLATES_VARIABLE in os.environ, f"{TEMPLATES_VARIABLE} is not set: no starter template to read")
@@ -495,6 +503,9 @@ command = "echo 'joined https://${dns.lead-node}:6443 in ${stack}'"
                     res = stack.exec("api", "pytest -q")
                     self.assertEqual(res.exit_code, 0)
                     self.assertEqual(res.stdout, "ran:pytest -q")
+                    server.fail_exec_substr = "make test"
+                    with self.assertRaises(CommandFailedError):
+                        stack.exec("api", "make test", check=True)
 
                 # Context manager destroyed the stack automatically on exit.
                 self.assertEqual(server.destroyed_stacks, ["ci-run-7"])
@@ -570,6 +581,30 @@ command = "echo 'joined https://${dns.lead-node}:6443 in ${stack}'"
                     self.assertEqual(set(server.destroyed_sandboxes), ids if rollback else set())
                     self.assertNotIn("__notes__", vars(ctx.exception))
                     self.assertEqual(server.destroyed_stacks, [])
+
+    def test_stack_up_reads(self) -> None:
+        """A read that fails for a reason that can pass is done again, and a service that ended ends the boot at once."""
+        stack = parse_stack_config('[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.db]\n')
+        for label, reads, said in (
+            ("busy", [503, "restoring", "running"], None),
+            ("suspended", ["suspended"], "service 'db' .* suspended"),
+            ("failed", ["failed"], "service 'db' .* failed"),
+            ("unread", [503] * 1_000, "service 'db' .* to run: the last read of its state failed .*unavailable"),
+        ):
+            with self.subTest(label):
+                server = _MockStackControlServer()
+                self.addCleanup(server.close)
+                server.reads = list(reads)
+                client = ClonaClient("sk-test-key", endpoint=server.endpoint)
+                if said is None:
+                    booted = client.stack_up(stack, poll_interval_secs=0.01)
+                    self.assertEqual([service.sandbox.status for service in booted.services], ["running"])
+                    self.assertEqual(server.reads, [])
+                else:
+                    with self.assertRaisesRegex(ClonaError, said) as raised:
+                        client.stack_up(stack, poll_interval_secs=0.01, timeout_secs=0.2 if label == "unread" else 120)
+                    self.assertEqual(raised.exception.code, "timeout" if label == "unread" else "internal")
+                    self.assertEqual(server.destroyed_sandboxes, [server.created[0]["sandbox_id"]])
 
     def test_stack_up_auto_stop(self) -> None:
         """Every sandbox of the stack gets the TTL asked for; a refused one creates nothing."""
@@ -781,6 +816,25 @@ command = "echo 'joined https://${dns.lead-node}:6443 in ${stack}'"
                     self._assert_boot_note(server, ctx.exception)
                 else:
                     self.assertNotIn("__notes__", vars(ctx.exception))
+
+    def test_stack_up_overridden_methods(self) -> None:
+        """Each request of a boot goes through a public method of the client, which a program can override."""
+        server = _MockStackControlServer()
+        self.addCleanup(server.close)
+        server.fail_exec_substr = "serve"
+        client = ClonaClient("sk-test-key", endpoint=server.endpoint)
+        stack = parse_stack_config('[stack]\nname = "app-dev"\nimage = "ci-runner"\n[services.db]\ncommand = "serve"\n')
+        with (
+            mock.patch.object(client, "create_sandbox", side_effect=client.create_sandbox) as created,
+            mock.patch.object(client, "get_sandbox", side_effect=client.get_sandbox) as polled,
+            mock.patch.object(client, "exec_sandbox", side_effect=client.exec_sandbox) as executed,
+            mock.patch.object(client, "destroy_sandbox", side_effect=client.destroy_sandbox) as destroyed,
+            self.assertRaisesRegex(ClonaError, "startup command"),
+        ):
+            client.stack_up(stack, poll_interval_secs=0.01)
+
+        self.assertEqual([method.call_count for method in (created, polled, executed, destroyed)], [1, 1, 1, 1])
+        self.assertEqual(len(server.requested_paths), 4)
 
     def test_stack_up_interrupted_submit(self) -> None:
         """An interrupt while a wave is submitted creates nothing: its thread may be unknown to the pool."""

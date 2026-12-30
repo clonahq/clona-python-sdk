@@ -3,31 +3,44 @@
 from __future__ import annotations
 
 import dataclasses
+import glob
 import json
 import os
+import random
+import re
+import signal
 import socket
+import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from collections import UserList
 from collections.abc import Callable
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from urllib.parse import parse_qs, urlparse
 
-SDK_SRC = Path(__file__).resolve().parents[1] / "src"
-if str(SDK_SRC) not in sys.path:
-    sys.path.insert(0, str(SDK_SRC))
+TESTS = str(Path(__file__).resolve().parent)
+if TESTS not in sys.path:
+    sys.path.insert(0, TESTS)
+
+from harness import (  # noqa: E402
+    RUNNER_POOL,
+    SAMPLE_PNG_BYTES,
+    MockControlServer,
+)
 
 import clona  # noqa: E402
 from clona import (  # noqa: E402
     TRACEPARENT_HEADER,
     AutoResizePolicy,
     ClonaClient,
+    ClonaError,
     ConflictError,
     InternalError,
     InvalidArgumentError,
@@ -35,787 +48,19 @@ from clona import (  # noqa: E402
     PermissionDeniedError,
     QuotaExceededError,
     Sandbox,
+    SandboxHandle,
     TimeoutError,
     TransportError,
     UnauthenticatedError,
     UnavailableError,
     sandbox_ref,
 )
-
-
-class _RecordedRequest:
-    def __init__(
-        self,
-        method: str,
-        path: str,
-        query: dict[str, list[str]],
-        headers: dict[str, str],
-        body: Any,
-    ) -> None:
-        self.method = method
-        self.path = path
-        self.query = query
-        self.headers = headers
-        self.body = body
-
-
-SAMPLE_PNG_BYTES = (
-    b"\x89PNG\r\n\x1a\n"
-    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
-    b"\x00\x00\x00\rIDATx\x9cc`\x00\x02\x00\x00\x05\x00\x01\r\n-\xb4"
-    b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
-
-
-class _MockControlServer:
-    def __init__(self) -> None:
-        self.requests: list[_RecordedRequest] = []
-        self.next_error: tuple[int, str, str, bool] | None = None
-        self.next_error_details: dict[str, Any] | None = None
-        self.snapshot_save: dict[str, Any] | None = None
-        self.next_screenshot_bytes: bytes | None = None
-        self.next_redirect: str | None = None
-        self.next_cut_status: int | None = None
-        parent = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-                return
-
-            def _handle(self, method: str) -> None:
-                parsed = urlparse(self.path)
-                length = int(self.headers.get("Content-Length", "0"))
-                raw_body = self.rfile.read(length) if length > 0 else b""
-                decoded = json.loads(raw_body.decode("utf-8")) if raw_body else None
-                hdrs = {k.lower(): v for k, v in self.headers.items()}
-                parent.requests.append(
-                    _RecordedRequest(method, parsed.path, parse_qs(parsed.query), hdrs, decoded)
-                )
-
-                if parent.next_redirect is not None:
-                    location = parent.next_redirect
-                    parent.next_redirect = None
-                    self.send_response(302)
-                    self.send_header("Location", location)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-
-                if parent.next_cut_status is not None:
-                    self.send_response(parent.next_cut_status)
-                    parent.next_cut_status = None
-                    self.send_header("Content-Length", "100")
-                    self.end_headers()
-                    self.wfile.write(b"{")
-                    return
-
-                if parent.next_error is not None:
-                    status_code, code, message, retryable = parent.next_error
-                    parent.next_error = None
-                    error = {"code": code, "message": message, "retryable": retryable}
-                    if parent.next_error_details is not None:
-                        error["details"] = parent.next_error_details
-                    self._send_json(status_code, {"version": 1, "status": "error", "error": error})
-                    return
-
-                tenant = "ten_owner"
-                path = parsed.path
-
-                if method == "GET" and path == "/healthz":
-                    self._send_json(200, {"status": "ok"})
-                    return
-
-                if method == "POST" and path == "/v1/sandboxes":
-                    resp_payload: dict[str, Any] = {
-                        "sandbox_id": "sbx_01TESTSANDBOX0000000000000",
-                        "tenant_id": tenant,
-                        "status": "running",
-                        "host_id": "hst_worker1",
-                    }
-                    if isinstance(decoded, dict):
-                        if "arch" in decoded:
-                            resp_payload["arch"] = decoded["arch"]
-                        if decoded.get("cpu_features"):
-                            resp_payload["cpu_features"] = sorted(set(decoded["cpu_features"]))
-                        if "size" in decoded:
-                            resp_payload["size"] = decoded["size"]
-                        if "auto_resize" in decoded:
-                            resp_payload["auto_resize"] = decoded["auto_resize"]
-                        if "labels" in decoded:
-                            resp_payload["labels"] = decoded["labels"]
-                        if decoded.get("auto_stop_ttl_secs") is not None:
-                            ttl = decoded["auto_stop_ttl_secs"]
-                            resp_payload["auto_stop_ttl_secs"] = ttl
-                            resp_payload["auto_stop_at_secs"] = 1_700_000_000 + ttl
-                            resp_payload["auto_stop_remaining_secs"] = ttl
-                    self._send_envelope(200, resp_payload)
-                    return
-
-                if method == "POST" and path.startswith("/v1/sandboxes/") and path.endswith("/stop"):
-                    self._send_envelope(
-                        200,
-                        {
-                            "sandbox_id": path.split("/")[3],
-                            "tenant_id": tenant,
-                            "status": "suspended",
-                            "stop_snapshot_id": "snp_01STOPSNAP0000000000000000",
-                            "auto_stop_ttl_secs": 3600,
-                        },
-                    )
-                    return
-
-                if method == "POST" and path.startswith("/v1/sandboxes/") and path.endswith("/resume"):
-                    self._send_envelope(
-                        200,
-                        {
-                            "sandbox_id": path.split("/")[3],
-                            "tenant_id": tenant,
-                            "status": "running",
-                            "paused": False,
-                            "host_id": "hst_worker1",
-                            "stop_snapshot_id": "snp_01STOPSNAP0000000000000000",
-                            "auto_stop_ttl_secs": 3600,
-                            "auto_stop_at_secs": 1_700_003_600,
-                            "auto_stop_remaining_secs": 3600,
-                        },
-                    )
-                    return
-
-                if method == "PATCH" and path.startswith("/v1/sandboxes/"):
-                    ttl = decoded.get("auto_stop_ttl_secs") if isinstance(decoded, dict) else None
-                    patched: dict[str, Any] = {
-                        "sandbox_id": path.rsplit("/", 1)[-1],
-                        "tenant_id": tenant,
-                        "status": "running",
-                        "expires_at_secs": 1_702_592_000,
-                    }
-                    if ttl is not None:
-                        patched["auto_stop_ttl_secs"] = ttl
-                        patched["auto_stop_at_secs"] = 1_700_000_000 + ttl
-                        patched["auto_stop_remaining_secs"] = ttl
-                    self._send_envelope(200, patched)
-                    return
-
-                if method == "POST" and path.startswith("/v1/sandboxes/") and path.endswith("/resize"):
-                    sbx_id = path.split("/")[3]
-                    target = decoded["target_size"] if isinstance(decoded, dict) else "m"
-                    sizes = {
-                        "s": (2, 4096),
-                        "m": (4, 8192),
-                        "l": (8, 16384),
-                        "xl": (16, 32768),
-                        "s-hm": (2, 8192),
-                        "m-hm": (4, 16384),
-                        "l-hm": (8, 32768),
-                        "xl-hm": (16, 65536),
-                        "s-hc": (4, 4096),
-                        "m-hc": (8, 8192),
-                        "l-hc": (16, 16384),
-                        "xl-hc": (32, 32768),
-                    }
-                    vcpus, mem = sizes.get(target, (4, 8192))
-                    self._send_envelope(
-                        200,
-                        {
-                            "sandbox_id": sbx_id,
-                            "previous_size": "s-hm",
-                            "current_size": target,
-                            "vcpus": vcpus,
-                            "memory_mib": mem,
-                            "status": "applied",
-                        },
-                    )
-                    return
-
-                if method == "GET" and path == "/v1/events":
-                    self._send_envelope(
-                        200,
-                        {
-                            "events": [
-                                {
-                                    "event_id": "evt_01resize",
-                                    "tenant_id": tenant,
-                                    "sandbox_id": "sbx_01TESTSANDBOX0000000000000",
-                                    "kind": "sandbox.resized",
-                                    "payload": {"from_size": "s", "to_size": "m"},
-                                    "created_at_unix_secs": 1733900000,
-                                }
-                            ]
-                        },
-                    )
-                    return
-
-                if method == "POST" and path == "/v1/policies/network":
-                    self._send_envelope(
-                        200,
-                        {
-                            "policy_id": "npol_01test",
-                            "name": decoded["name"],
-                            "selector": decoded.get("selector", {}),
-                            "egress_allow": decoded.get("egress_allow", []),
-                            "egress_deny": decoded.get("egress_deny", []),
-                            "allow_default_egress": decoded.get("allow_default_egress", True),
-                        },
-                    )
-                    return
-
-                if method == "GET" and path == "/v1/policies/network":
-                    self._send_envelope(
-                        200,
-                        {
-                            "policies": [
-                                {
-                                    "policy_id": "npol_01test",
-                                    "name": "allow-github",
-                                    "selector": {"env": "ci"},
-                                    "egress_allow": ["github.com"],
-                                    "egress_deny": [],
-                                    "allow_default_egress": False,
-                                }
-                            ]
-                        },
-                    )
-                    return
-
-                if method == "DELETE" and path.startswith("/v1/policies/network/"):
-                    pol_id = path.rsplit("/", 1)[-1]
-                    self._send_envelope(200, {"policy_id": pol_id, "deleted": True})
-                    return
-
-                if method == "POST" and path == "/v1/policies/secrets":
-                    self._send_envelope(
-                        200,
-                        {
-                            "binding_id": "sbind_01test",
-                            "name": decoded["name"],
-                            "selector": decoded.get("selector", {}),
-                            "env_key": decoded["env_key"],
-                        },
-                    )
-                    return
-
-                if method == "GET" and path == "/v1/policies/secrets":
-                    self._send_envelope(
-                        200,
-                        {
-                            "bindings": [
-                                {
-                                    "binding_id": "sbind_01test",
-                                    "name": "openai-key",
-                                    "selector": {"role": "agent"},
-                                    "env_key": "OPENAI_API_KEY",
-                                }
-                            ]
-                        },
-                    )
-                    return
-
-                if method == "DELETE" and path.startswith("/v1/policies/secrets/"):
-                    bind_id = path.rsplit("/", 1)[-1]
-                    self._send_envelope(200, {"binding_id": bind_id, "deleted": True})
-                    return
-
-                if method == "GET" and path == "/v1/sandboxes":
-                    self._send_envelope(
-                        200,
-                        {
-                            "sandboxes": [
-                                {
-                                    "sandbox_id": "sbx_01TESTSANDBOX0000000000000",
-                                    "tenant_id": tenant,
-                                    "status": "running",
-                                }
-                            ]
-                        },
-                    )
-                    return
-
-                if method == "GET" and path.startswith("/v1/sandboxes/") and path.endswith("/processes"):
-                    sbx_id = path.split("/")[3]
-                    all_procs = [
-                        {
-                            "pid": 1,
-                            "ppid": 0,
-                            "user": "root",
-                            "state": "S",
-                            "cpu_percent": 0.2,
-                            "cpu_time_ms": 120,
-                            "memory_rss_kib": 4096,
-                            "memory_percent": 0.4,
-                            "started_at_secs": 1700000000,
-                            "command": "/sbin/init",
-                        },
-                        {
-                            "pid": 42,
-                            "ppid": 1,
-                            "user": "app",
-                            "state": "R",
-                            "cpu_percent": 37.5,
-                            "cpu_time_ms": 4800,
-                            "memory_rss_kib": 32768,
-                            "memory_percent": 3.1,
-                            "started_at_secs": 1700000010,
-                            "command": "python3 worker.py",
-                        },
-                        {
-                            "pid": 99,
-                            "ppid": 1,
-                            "user": "app",
-                            "state": "S",
-                            "cpu_percent": 4.0,
-                            "cpu_time_ms": 900,
-                            "memory_rss_kib": 131072,
-                            "memory_percent": 12.5,
-                            "started_at_secs": 1700000020,
-                            "command": "node server.js",
-                        },
-                    ]
-                    qs = parse_qs(parsed.query)
-                    if "max_entries" in qs:
-                        all_procs = all_procs[: int(qs["max_entries"][0])]
-                    self._send_envelope(
-                        200,
-                        {
-                            "sandbox_id": sbx_id,
-                            "total_memory_kib": 1048576,
-                            "uptime_secs": 360,
-                            "processes": all_procs,
-                        },
-                    )
-                    return
-
-                if method == "GET" and path.startswith("/v1/sandboxes/") and path.endswith("/screenshot"):
-                    payload_bytes = (
-                        parent.next_screenshot_bytes
-                        if parent.next_screenshot_bytes is not None
-                        else SAMPLE_PNG_BYTES
-                    )
-                    parent.next_screenshot_bytes = None
-                    self.send_response(200)
-                    self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(payload_bytes)))
-                    self.send_header("X-Clona-Width", "1")
-                    self.send_header("X-Clona-Height", "1")
-                    self.send_header("X-Clona-Capture-Source", "presenter_unix")
-                    self.end_headers()
-                    self.wfile.write(payload_bytes)
-                    return
-
-                if method == "GET" and path.startswith("/v1/sandboxes/"):
-                    sbx_id = path.rsplit("/", 1)[-1]
-                    include_placement = parse_qs(parsed.query).get("include_placement") == ["true"]
-                    payload: dict[str, Any] = {
-                        "sandbox_id": sbx_id,
-                        "tenant_id": tenant,
-                        "status": "running",
-                    }
-                    if include_placement:
-                        payload["host_id"] = "hst_worker1"
-                    self._send_envelope(200, payload)
-                    return
-
-                if method == "POST" and path.endswith("/exec"):
-                    sbx_id = path.split("/")[3]
-                    if isinstance(decoded, dict) and decoded.get("detach"):
-                        self._send_envelope(
-                            200,
-                            {
-                                "sandbox_id": sbx_id,
-                                "exit_code": 0,
-                                "stdout": "",
-                                "stderr": "",
-                                "duration_ms": 5,
-                                "detached": True,
-                                "pid": 4242,
-                                "log_path": decoded.get("log_path", "/dev/null"),
-                            },
-                        )
-                    else:
-                        self._send_envelope(
-                            200,
-                            {
-                                "sandbox_id": sbx_id,
-                                "exit_code": 0,
-                                "stdout": "hello from guest\n",
-                                "stderr": "",
-                                "duration_ms": 14,
-                            },
-                        )
-                    return
-
-                if method == "POST" and path.startswith("/v1/sandboxes/") and path.endswith("/snapshot"):
-                    sbx_id = path.split("/")[3]
-                    self._send_envelope(
-                        200,
-                        {
-                            "snapshot_id": "snp_01TESTSNAP0000000000000000",
-                            "sandbox_id": sbx_id,
-                            "tenant_id": tenant,
-                            "size": "s",
-                            "created_at_secs": 1700000000,
-                        },
-                    )
-                    return
-
-                if method == "POST" and path == "/v1/sandboxes/restore":
-                    self._send_envelope(
-                        200,
-                        {
-                            "sandbox_id": "sbx_01RESTORED0000000000000000",
-                            "snapshot_id": decoded["snapshot_id"],
-                            "tenant_id": tenant,
-                            "status": "running",
-                            "host_id": "hst_worker1",
-                        },
-                    )
-                    return
-
-                if method == "POST" and path.startswith("/v1/sandboxes/") and path.endswith("/fork"):
-                    sbx_id = path.split("/")[3]
-                    self._send_envelope(
-                        200,
-                        {
-                            "parent_sandbox_id": sbx_id,
-                            "snapshot_id": "snp_01FORKSNAP0000000000000000",
-                            "sandboxes": [
-                                {
-                                    "sandbox_id": "sbx_01FORKED000000000000000000",
-                                    "tenant_id": tenant,
-                                    "status": "running",
-                                }
-                            ],
-                        },
-                    )
-                    return
-
-                if method == "DELETE" and path.startswith("/v1/sandboxes/"):
-                    sbx_id = path.rsplit("/", 1)[-1]
-                    self._send_envelope(200, {"sandbox_id": sbx_id, "destroyed": True})
-                    return
-
-                if method == "GET" and path == "/v1/stacks":
-                    self._send_envelope(
-                        200,
-                        {
-                            "stacks": [
-                                {
-                                    "stack": "checkout-main",
-                                    "services": [
-                                        {
-                                            "service": "api",
-                                            "sandbox_id": "sbx_01API000000000000000000000",
-                                            "status": "running",
-                                            "image": "ubuntu",
-                                            "host_id": "hst_worker1",
-                                        }
-                                    ],
-                                }
-                            ]
-                        },
-                    )
-                    return
-
-                if method == "POST" and path.startswith("/v1/stacks/") and path.endswith("/snapshot"):
-                    stack = path.split("/")[3]
-                    self._send_envelope(
-                        200,
-                        {
-                            "stack": stack,
-                            "snapshots": [
-                                {
-                                    "service": "api",
-                                    "sandbox_id": "sbx_01API000000000000000000000",
-                                    "snapshot_id": "snp_01STACKSNAP000000000000000",
-                                }
-                            ],
-                        },
-                    )
-                    return
-
-                if method == "POST" and path.startswith("/v1/stacks/") and path.endswith("/fork"):
-                    source_stack = path.split("/")[3]
-                    target_stack = decoded["target_stack"]
-                    self._send_envelope(
-                        200,
-                        {
-                            "source_stack": source_stack,
-                            "target_stack": target_stack,
-                            "services": [
-                                {
-                                    "service": "api",
-                                    "source_sandbox_id": "sbx_01API000000000000000000000",
-                                    "snapshot_id": "snp_01STACKSNAP000000000000000",
-                                    "forked_sandbox_id": "sbx_01FORKAPI00000000000000000",
-                                    "status": "running",
-                                    "host_id": "hst_worker1",
-                                }
-                            ],
-                        },
-                    )
-                    return
-
-                if method == "DELETE" and path.startswith("/v1/stacks/"):
-                    stack = path.rsplit("/", 1)[-1]
-                    self._send_envelope(
-                        200,
-                        {
-                            "stack": stack,
-                            "destroyed_sandbox_ids": ["sbx_01FORKAPI00000000000000000"],
-                        },
-                    )
-                    return
-
-                if method == "GET" and path == "/v1/snapshots":
-                    self._send_envelope(
-                        200,
-                        {
-                            "snapshots": [
-                                {
-                                    "snapshot_id": "snp_01TESTSNAP0000000000000000",
-                                    "tenant_id": tenant,
-                                    "source_sandbox_id": "sbx_01TESTSANDBOX0000000000000",
-                                    "label": "warm-v1",
-                                    "image": "ubuntu",
-                                    "size": "s",
-                                    "created_at_secs": 1700000000,
-                                }
-                            ]
-                        },
-                    )
-                    return
-
-                if method == "GET" and path.startswith("/v1/snapshots/"):
-                    snp_id = path.rsplit("/", 1)[-1]
-                    if parent.snapshot_save is not None:
-                        self._send_envelope(200, {"save": parent.snapshot_save})
-                        return
-                    self._send_envelope(
-                        200,
-                        {
-                            "snapshot": {
-                                "snapshot_id": snp_id,
-                                "tenant_id": tenant,
-                                "source_sandbox_id": "sbx_01TESTSANDBOX0000000000000",
-                                "label": "warm-v1",
-                                "image": "ubuntu",
-                                "size": "s",
-                                "created_at_secs": 1700000000,
-                            }
-                        },
-                    )
-                    return
-
-                if method == "DELETE" and path.startswith("/v1/snapshots/"):
-                    snp_id = path.rsplit("/", 1)[-1]
-                    self._send_envelope(200, {"snapshot_id": snp_id, "deleted": True})
-                    return
-
-                if method == "GET" and path == "/v1/images":
-                    self._send_envelope(
-                        200,
-                        {
-                            "images": [
-                                {
-                                    "name": "ubuntu",
-                                    "kernel_path": "/opt/clona/kernel",
-                                    "rootfs_path": "/opt/clona/guest-ubuntu.ext4",
-                                    "digest": "sha256:abc123",
-                                    "created_at_secs": 1700000000,
-                                }
-                            ]
-                        },
-                    )
-                    return
-
-                if method == "POST" and path == "/v1/images":
-                    image_payload: dict[str, Any] = {
-                        "name": decoded["name"],
-                        "kernel_path": decoded["kernel_path"],
-                        "rootfs_path": decoded["rootfs_path"],
-                        "digest": decoded.get("digest"),
-                        "created_at_secs": 1700000000,
-                    }
-                    if "arch" in decoded:
-                        image_payload["arch"] = decoded["arch"]
-                    self._send_envelope(200, {"image": image_payload})
-                    return
-
-                if method == "GET" and path == "/v1/runner-pools":
-                    pool = {
-                        "pool_name": "ci-runner",
-                        "tenant_id": tenant,
-                        "repo": "acme/my-app",
-                        "labels": ["self-hosted", "clona-ci"],
-                        "image": "ubuntu",
-                        "snapshot_id": None,
-                        "max_concurrency": 4,
-                        "size": "m-hc",
-                    }
-                    answer: dict[str, Any] = {"pools": [pool]}
-                    if parse_qs(parsed.query).get("repo") == ["acme/blocked"]:
-                        answer["pools"] += [
-                            {**pool, "pool_name": "net"},
-                            {**pool, "pool_name": "idle", "jobs_waiting": 0},
-                            {**pool, "pool_name": "full", "jobs_waiting": 2, "waiting_reason": "slots_full"},
-                            {**pool, "pool_name": "later", "jobs_waiting": 1, "waiting_reason": "a_later_reason"},
-                        ]
-                        answer["not_starting_reasons"] = {"net": "The VPC no longer exists."}
-                    self._send_envelope(200, answer)
-                    return
-
-                if method == "POST" and path == "/v1/runner-pools":
-                    self._send_envelope(
-                        200,
-                        {
-                            "pool": {
-                                "pool_name": decoded["pool_name"],
-                                "tenant_id": tenant,
-                                "repo": decoded["repo"],
-                                "labels": decoded["labels_csv"].split(","),
-                                "image": decoded["image"],
-                                "snapshot_id": decoded.get("snapshot_id"),
-                                "max_concurrency": decoded.get("max_concurrency", 2),
-                                "size": decoded.get("size"),
-                            }
-                        },
-                    )
-                    return
-
-                if method in ("POST", "DELETE") and path.startswith("/v1/runner-pools/") and path.endswith("/warm-snapshot"):
-                    pool_name = path.split("/")[3]
-                    self._send_envelope(
-                        200,
-                        {
-                            "pool": {
-                                "pool_name": pool_name,
-                                "tenant_id": tenant,
-                                "repo": "acme/my-app",
-                                "labels": ["self-hosted"],
-                                "image": "ubuntu",
-                                "snapshot_id": decoded["snapshot_id"] if method == "POST" else None,
-                                "max_concurrency": 4,
-                            }
-                        },
-                    )
-                    return
-
-                if method == "DELETE" and path.startswith("/v1/runner-pools/"):
-                    pool_name = path.rsplit("/", 1)[-1]
-                    self._send_envelope(200, {"pool_name": pool_name, "deleted": True})
-                    return
-
-                if method == "POST" and path == "/v1/mcp":
-                    rpc_method = decoded["method"]
-                    if rpc_method == "tools/list":
-                        self._send_json(
-                            200,
-                            {
-                                "jsonrpc": "2.0",
-                                "id": decoded["id"],
-                                "result": {
-                                    "tools": [
-                                        {
-                                            "name": "clona_sandbox_list",
-                                            "description": "List sandboxes",
-                                            "inputSchema": {"type": "object", "properties": {}},
-                                        }
-                                    ]
-                                },
-                            },
-                        )
-                        return
-                    if rpc_method == "tools/call":
-                        tool_name = decoded["params"]["name"]
-                        if tool_name == "missing_tool":
-                            self._send_json(
-                                200,
-                                {
-                                    "jsonrpc": "2.0",
-                                    "id": decoded["id"],
-                                    "result": {
-                                        "isError": True,
-                                        "content": [],
-                                        "structuredContent": {
-                                            "version": 1,
-                                            "status": "error",
-                                            "error": {
-                                                "code": "not_found",
-                                                "message": "unknown tool",
-                                                "retryable": False,
-                                                "details": {"tool": "missing_tool"},
-                                            },
-                                        },
-                                    },
-                                },
-                            )
-                            return
-                        self._send_json(
-                            200,
-                            {
-                                "jsonrpc": "2.0",
-                                "id": decoded["id"],
-                                "result": {
-                                    "isError": False,
-                                    "content": [{"type": "text", "text": "{}"}],
-                                    "structuredContent": {
-                                        "version": 1,
-                                        "status": "ok",
-                                        "data": {"sandboxes": []},
-                                    },
-                                },
-                            },
-                        )
-                        return
-
-                self._send_json(
-                    404,
-                    {
-                        "version": 1,
-                        "status": "error",
-                        "error": {"code": "not_found", "message": "not found", "retryable": False},
-                    },
-                )
-
-            def _send_envelope(self, status_code: int, data: dict[str, Any]) -> None:
-                self._send_json(status_code, {"version": 1, "status": "ok", "data": data})
-
-            def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
-                encoded = json.dumps(payload).encode("utf-8")
-                self.send_response(status_code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-
-            def do_GET(self) -> None:
-                self._handle("GET")
-
-            def do_POST(self) -> None:
-                self._handle("POST")
-
-            def do_DELETE(self) -> None:
-                self._handle("DELETE")
-
-            def do_PATCH(self) -> None:
-                self._handle("PATCH")
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    @property
-    def url(self) -> str:
-        host, port = self.server.server_address
-        return f"http://{host}:{port}"
-
-    def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
+from clona._keepalive import keepalive_options  # noqa: E402
 
 
 class TestClonaClientUnit(unittest.TestCase):
     def setUp(self) -> None:
-        self.mock = _MockControlServer()
+        self.mock = MockControlServer()
         self.explicit_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
         self.client = ClonaClient(
             "sk-test-key",
@@ -837,6 +82,7 @@ class TestClonaClientUnit(unittest.TestCase):
 
         auto_client = ClonaClient("sk-test-key", endpoint=self.mock.url)
         auto_client.healthz()
+        self.assertNotIn("authorization", self.mock.requests[-1].headers, "the probe needs no key")
         auto_tp = self.mock.requests[-1].headers[TRACEPARENT_HEADER]
         parts = auto_tp.split("-")
         self.assertEqual(len(parts), 4)
@@ -890,11 +136,16 @@ class TestClonaClientUnit(unittest.TestCase):
                 self.assertEqual(req.headers.get("authorization"), authorization)
                 self.assertEqual(req.headers[TRACEPARENT_HEADER], traceparent)
 
+        with mock.patch.object(clona.client, "UrllibTransport", wraps=clona.client.UrllibTransport) as transport:
+            self.client.with_traceparent(other_tp)
+        transport.assert_called_once()
+
     def test_cross_origin_redirect(self) -> None:
-        """A redirect of an authenticated request to another port or scheme is refused, and the key never follows it."""
-        other = _MockControlServer()
+        """A redirect of an authenticated request to another host, port or scheme is refused, and the key never follows it."""
+        other = MockControlServer()
         self.addCleanup(other.close)
         rows = [
+            ("another host", self.mock.url.replace("127.0.0.1", "localhost", 1) + "/v1/sandboxes"),
             ("another port", f"{other.url}/v1/sandboxes"),
             ("another scheme", self.mock.url.replace("http://", "https://", 1) + "/v1/sandboxes"),
         ]
@@ -1061,6 +312,16 @@ class TestClonaClientUnit(unittest.TestCase):
         with self.assertRaises(NotFoundError) as ctx:
             self.client.mcp_call_tool("missing_tool", {})
         self.assertEqual(ctx.exception.details, {"tool": "missing_tool"})
+
+    def test_runner_pool_malformed(self) -> None:
+        """An answer that is no pool is a TransportError that names the field."""
+        for answer, field in [
+            ({}, "pool"),
+            ({"pool": "ci-pool"}, "pool"),
+            ({"pool": {**RUNNER_POOL, "image": 7}}, "image"),
+        ]:
+            with self.subTest(answer=answer), self.assertRaisesRegex(TransportError, rf"\b{field}\b"):
+                clona.RunnerPool.from_answer(answer)
 
     def test_sandbox_last_stop_failure(self) -> None:
         data = {"sandbox_id": "sbx_one", "status": "running"}
@@ -1334,6 +595,13 @@ class TestClonaClientUnit(unittest.TestCase):
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o600)
 
+                link = Path(tmp) / "link.png"
+                link.symlink_to(Path(tmp) / "elsewhere.png")
+                with self.assertRaises(OSError):
+                    self.client.screenshot("sbx_01SCREEN000000000000000000", save_to=link)
+                self.assertFalse((Path(tmp) / "elsewhere.png").exists())
+                self.mock.requests.pop()
+
             shot_req = [r for r in self.mock.requests if r.path.endswith("/screenshot")][-2]
             self.assertEqual(shot_req.path, "/v1/sandboxes/sbx_01TESTSANDBOX0000000000000/screenshot")
             self.assertEqual(shot_req.query, {"display": [":0"]})
@@ -1554,6 +822,49 @@ class TestClonaClientUnit(unittest.TestCase):
                 call(timeout_secs=0)
             self.assertEqual(len(self.mock.requests), sent, label)
 
+    def test_keepalive(self) -> None:
+        """The connection of a request is probed after 15 s of silence, then every 15 s, with or without TLS."""
+        if sys.platform == "darwin":
+            idle = socket.TCP_KEEPALIVE
+        else:
+            idle = socket.TCP_KEEPIDLE
+        connect = socket.create_connection
+        connections: list[socket.socket] = []
+
+        def recorded_connect(*args: Any, **kwargs: Any) -> socket.socket:
+            connected = connect(*args, **kwargs)
+            # A duplicate has the options of the connection, and is still open once the answer is read.
+            connections.append(connected.dup())
+            return connected
+
+        for scheme in ("http", "https"):
+            client = ClonaClient(api_key="sk-test-key", endpoint=self.mock.url.replace("http", scheme))
+            with (
+                self.subTest(scheme),
+                mock.patch.object(socket, "create_connection", recorded_connect),
+                # The test server speaks no TLS.
+                mock.patch.object(ssl.SSLContext, "wrap_socket", lambda context, sock, **options: sock),
+            ):
+                client.list_sandboxes()
+
+                with connections.pop() as connection:
+                    self.assertTrue(connection.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE))
+                    self.assertEqual(connection.getsockopt(socket.IPPROTO_TCP, idle), 15)
+                    self.assertEqual(connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL), 15)
+                    self.assertEqual(connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT), 3)
+
+    def test_keepalive_macos(self) -> None:
+        """macOS has its own name for the time before the first probe."""
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(socket, "TCP_KEEPALIVE", 16, create=True):
+            self.assertIn((socket.IPPROTO_TCP, 16, 15), keepalive_options())
+
+    def test_keepalive_without_times(self) -> None:
+        """A machine with no keepalive time per socket keeps its own times."""
+        with mock.patch.object(socket, "TCP_KEEPINTVL"):
+            del socket.TCP_KEEPINTVL
+
+            self.assertEqual(keepalive_options(), ((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),))
+
     def test_exec_foreground_timeouts(self) -> None:
         sbx_id = "sbx_01TESTSANDBOX0000000000000"
         captured_timeouts: list[float | None] = []
@@ -1582,6 +893,502 @@ class TestClonaClientUnit(unittest.TestCase):
                     self.assertEqual(req.body, expected_body)
         finally:
             self.client._opener.open = orig_open  # type: ignore[method-assign]
+
+    @staticmethod
+    def _run_in_shell(command: str) -> dict[str, Any]:
+        """Runs ``command`` in this machine's shell, as a sandbox would."""
+        done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=30, check=False)
+        return {"exit_code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}
+
+    def _upload_leftovers(self, remote: Path) -> list[str]:
+        """What the commands sent so far left of their temporary files, in ``/tmp`` and beside ``remote``."""
+        folders = {found for r in self.mock.requests if r.path.endswith("/exec") for found in re.findall(r"/tmp/\.clona-cp\.[0-9a-f]+", r.body["command"])}
+        self.assertEqual(len(folders), 1)
+        return [folder for folder in folders if os.path.exists(folder)] + [str(path) for path in remote.parent.glob(".clona-cp.*")]
+
+    def test_upload_file(self) -> None:
+        """The file arrives whole with its permission bits, in place of the one that was there, and no temporary folder is left."""
+        self.mock.run_command = self._run_in_shell
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            for label, size, mode, target in (
+                ("empty", 0, 0o600, "empty"),
+                ("one part", 29_999, 0o755, "missing/folders/it's here"),
+                ("two whole parts", 60_000, 0o644, "$(whole)"),
+                ("over one batch", 270_001, 0o640, "replaced"),
+            ):
+                with self.subTest(label):
+                    self.mock.requests.clear()
+                    content = os.urandom(size)
+                    source.write_bytes(content)
+                    source.chmod(mode)
+                    remote = Path(tmp) / "guest" / target
+                    if label == "over one batch":
+                        remote.write_bytes(b"before")
+
+                    self.client.upload_file("sbx_a", source, str(remote))
+
+                    self.assertEqual(remote.read_bytes(), content)
+                    self.assertEqual(stat.S_IMODE(remote.stat().st_mode), mode)
+                    self.assertEqual({r.path for r in self.mock.requests}, {"/v1/sandboxes/sbx_a/exec"})
+                    self.assertEqual(self._upload_leftovers(remote), [])
+
+    @unittest.skipUnless(os.name == "posix", "needs a signal sent to a thread")
+    def test_upload_stopped(self) -> None:
+        """An upload that is refused or interrupted removes its temporary files after the last part that was being written."""
+        # A run started with SIGINT ignored, as a script's background job is, has no handler that raises.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        exit_pool = ThreadPoolExecutor.__exit__
+        for error in (PermissionDeniedError, KeyboardInterrupt):
+            with self.subTest(error.__name__), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source"
+                source.write_bytes(b"x" * 270_001)
+                remote = Path(tmp) / "remote"
+                remote.write_bytes(b"before")
+                is_waited_for = threading.Event()
+                # A part that has not begun when the error comes is not sent.
+                begun = threading.Barrier(8)
+
+                def waited_exit(pool: ThreadPoolExecutor, *raised: Any) -> bool | None:
+                    is_waited_for.set()
+                    return exit_pool(pool, *raised)
+
+                def run_command(command: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+                    if "/p_00000" in command:
+                        begun.wait(10)
+                    if "/p_000000" in command:
+                        if error is PermissionDeniedError:
+                            return 403, {"code": "permission_denied", "message": "no", "retryable": False}
+                        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                    if "/p_00000" in command:
+                        is_waited_for.wait(10)
+                    return self._run_in_shell(command)
+
+                self.mock.requests.clear()
+                self.mock.run_command = run_command
+
+                with mock.patch.object(ThreadPoolExecutor, "__exit__", waited_exit), self.assertRaises(error):
+                    self.client.upload_file("sbx_a", source, str(remote))
+
+                commands = [r.body["command"] for r in self.mock.requests]
+                self.assertEqual(len([command for command in commands if command.startswith("printf ")]), 8)
+                self.assertTrue(commands[-1].startswith("rm -rf "))
+                self.assertEqual(self._upload_leftovers(remote), [])
+                self.assertEqual(remote.read_bytes(), b"before")
+
+    def test_upload_overridden_exec(self) -> None:
+        """Each command of an upload goes through the client's own ``exec_sandbox``, which a program can override."""
+        exec_sandbox = self.client.exec_sandbox
+        with (
+            tempfile.NamedTemporaryFile() as source,
+            mock.patch.object(self.client, "exec_sandbox", side_effect=exec_sandbox) as overridden,
+        ):
+            self.client.upload_file("sbx_a", source.name, "/workspace/file")
+
+        self.assertEqual(overridden.call_count, 4)
+        self.assertEqual(len(self.mock.requests), 4)
+
+    def test_upload_part_command(self) -> None:
+        """A part has the form that the output history of a sandbox recognizes, within the 64 KiB of a command."""
+        self.mock.run_command = lambda command: {}
+        with tempfile.NamedTemporaryFile() as source:
+            source.write(b"x" * 30_001)
+            source.flush()
+            with self.client.sandbox("ubuntu") as handle:
+                handle.upload(source.name, "/workspace/file")
+
+        commands = [r.body["command"] for r in self.mock.requests if r.path.endswith("/exec")]
+        parts = [command for command in commands if "/p_0" in command]
+        self.assertEqual(len(parts), 2)
+        for part in parts:
+            self.assertRegex(part, r"\Aprintf '%s' '[A-Za-z0-9+/=]+' > '/tmp/\.clona-cp\.[0-9a-f]{32}/p_00000[01]'\Z")
+            self.assertLess(len(part), 65_536)
+
+    def test_upload_retries(self) -> None:
+        """A command that fails for a reason that can pass is sent again, twice at most. Any other error is raised at once."""
+        for label, status, retryable, failures, sent, error in (
+            ("passes", 503, True, 2, 3, None),
+            ("server error", 500, False, 2, 3, None),
+            ("rate limit", 429, False, 1, 2, None),
+            ("goes on", 503, True, 9, 3, UnavailableError),
+            ("refused", 403, False, 9, 1, PermissionDeniedError),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp, mock.patch.object(clona.client, "time", wraps=time) as clock:
+                # The client's clock alone: the shell of the other side waits on the real one.
+                clock.sleep.return_value = None
+                source = Path(tmp) / "source"
+                source.write_bytes(b"content")
+                remote = Path(tmp) / "remote"
+                code = {403: "permission_denied", 429: "quota_exceeded", 500: "internal", 503: "unavailable"}[status]
+                tries = []
+
+                def run_command(command: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+                    if "/p_000000" in command:
+                        tries.append(command)
+                        if len(tries) <= failures:
+                            return status, {"code": code, "message": "no", "retryable": retryable}
+                    return self._run_in_shell(command)
+
+                self.mock.requests.clear()
+                self.mock.run_command = run_command
+                if error is None:
+                    self.client.upload_file("sbx_a", source, str(remote))
+                    self.assertEqual(remote.read_bytes(), b"content")
+                else:
+                    with self.assertRaises(error):
+                        self.client.upload_file("sbx_a", source, str(remote))
+                    self.assertFalse(remote.exists())
+
+                self.assertEqual(len(tries), sent)
+                self.assertEqual([call.args[0] for call in clock.sleep.call_args_list], [0.25, 0.75][: sent - 1])
+                self.assertEqual(self._upload_leftovers(remote), [])
+
+    def test_upload_lost_answer(self) -> None:
+        """A step that ran and whose answer was lost runs again, and the upload ends as if it had run once."""
+        for label, start in (
+            ("folder", "mkdir -p -m 700 "),
+            ("part", "printf "),
+            ("rename", "if [ -d "),
+            ("removal", "rm -rf "),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp, mock.patch.object(clona.client, "time", wraps=time) as clock:
+                clock.sleep.return_value = None
+                source = Path(tmp) / "source"
+                source.write_bytes(b"content")
+                source.chmod(0o750)
+                remote = Path(tmp) / "remote"
+                remote.write_bytes(b"before")
+                played = []
+
+                def run_command(command: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+                    result = self._run_in_shell(command)
+                    if command.startswith(start):
+                        played.append(command)
+                        if len(played) == 1:
+                            return 503, {"code": "unavailable", "message": "no", "retryable": True}
+                    return result
+
+                self.mock.requests.clear()
+                self.mock.run_command = run_command
+
+                self.client.upload_file("sbx_a", source, str(remote))
+
+                self.assertEqual(len(played), 2)
+                self.assertEqual(remote.read_bytes(), b"content")
+                self.assertEqual(stat.S_IMODE(remote.stat().st_mode), 0o750)
+                self.assertEqual(self._upload_leftovers(remote), [])
+
+    def test_upload_removal_refused(self) -> None:
+        """An upload whose temporary files could not be removed is done."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(clona.client, "time", wraps=time) as clock:
+            clock.sleep.return_value = None
+            source = Path(tmp) / "source"
+            source.write_bytes(b"content")
+
+            def run_command(command: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+                self._run_in_shell(command)
+                return (503, {"code": "unavailable", "message": "no", "retryable": True}) if command.startswith("rm -rf ") else {}
+
+            self.mock.run_command = run_command
+            self.client.upload_file("sbx_a", source, str(Path(tmp) / "remote"))
+
+            self.assertEqual((Path(tmp) / "remote").read_bytes(), b"content")
+
+    def test_upload_beside_target(self) -> None:
+        """The file is put together in the folder of its place, which can be another file system than ``/tmp``."""
+        with tempfile.NamedTemporaryFile() as source:
+            for remote, folder in (("/workspace/app/run.sh", "/workspace/app/"), ("/run.sh", "/"), ("/it's here/run.sh", "'/it'\"'\"'s here/")):
+                with self.subTest(remote=remote):
+                    self.mock.requests.clear()
+
+                    self.client.upload_file("sbx_a", source.name, remote)
+
+                    self.assertIn(f"mktemp {folder}.clona-cp.", self.mock.requests[-2].body["command"])
+                    self.assertRegex(self.mock.requests[-1].body["command"], rf"^rm -rf -- '/tmp/\.clona-cp\.[0-9a-f]{{32}}' {re.escape(folder)}\.clona-cp\.")
+
+    def test_transient_errors(self) -> None:
+        """An error may pass when the answer says so, or for a 429 or a 5xx other than 501 that does not."""
+        for retryable, status, transient in (
+            (True, None, True), (False, None, False), (True, 409, True), (False, 409, False), (False, 429, True), (False, 499, False), (False, 500, True), (False, 501, False),
+            (True, 501, True), (False, 503, True),
+        ):
+            with self.subTest(retryable=retryable, status=status):
+                self.assertIs(ClonaError("no", retryable=retryable, status_code=status).is_transient, transient)
+
+    def test_upload_not_written(self) -> None:
+        """A copy that the sandbox could not write raises ``upload_failed``, and leaves what was there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            source.write_bytes(b"content")
+            remote = Path(tmp) / "remote"
+            folder = Path(tmp) / "folder"
+            folder.mkdir()
+
+            def lose_part(command: str) -> dict[str, Any]:
+                return self._run_in_shell(command.replace("Y29udGVudA==", "Y29udGVu"))
+
+            def time_out(command: str) -> dict[str, Any]:
+                return {"timed_out": True} if "sha256sum" in command else {}
+
+            for label, run_command, target, said in (
+                ("part cut", lose_part, remote, "the copy differs"),
+                ("folder there", self._run_in_shell, folder, "a folder has this path"),
+                ("timed out", time_out, remote, "timed out"),
+            ):
+                with self.subTest(label):
+                    remote.write_bytes(b"before")
+                    self.mock.run_command = run_command
+
+                    with self.assertRaisesRegex(ClonaError, said) as raised:
+                        self.client.upload_file("sbx_a", source, str(target))
+
+                    self.assertEqual(raised.exception.code, "upload_failed")
+                    self.assertEqual(remote.read_bytes(), b"before")
+                    self.assertEqual(sorted(path.name for path in Path(tmp).rglob("*")), ["folder", "remote", "source"])
+
+    def test_upload_rejected(self) -> None:
+        """A path that cannot be a file of the sandbox and a file over 64 MiB are refused with nothing sent."""
+        with tempfile.NamedTemporaryFile() as source:
+            for remote in ("", "relative", "/tmp/", "/tmp/../etc/passwd", "/dev/null", "/proc/self/mem", "/tmp/a\nb"):
+                with self.subTest(remote=remote), self.assertRaises(InvalidArgumentError):
+                    self.client.upload_file("sbx_a", source.name, remote)
+
+            source.truncate(67_108_865)
+            with self.assertRaisesRegex(InvalidArgumentError, "67108865 bytes"):
+                self.client.upload_file("sbx_a", source.name, "/tmp/large")
+
+        self.assertEqual(self.mock.requests, [])
+
+    def test_write_file(self) -> None:
+        """A text or bytes become a file with the mode given, 644 without one."""
+        self.mock.run_command = self._run_in_shell
+        with tempfile.TemporaryDirectory() as tmp:
+            handle = SandboxHandle(self.client, Sandbox("sbx_a", "running"))
+            for label, content, options, written, mode in (
+                ("text", "h\u00e9llo\n", {}, b"h\xc3\xa9llo\n", 0o644),
+                ("bytes", b"\x00\xff", {"mode": 0o700}, b"\x00\xff", 0o700),
+                ("empty", "", {}, b"", 0o644),
+            ):
+                with self.subTest(label):
+                    remote = Path(tmp) / "folder" / label
+
+                    handle.write_file(str(remote), content, **options)
+
+                    self.assertEqual(remote.read_bytes(), written)
+                    self.assertEqual(stat.S_IMODE(remote.stat().st_mode), mode)
+
+            self.mock.requests.clear()
+            for path, content, mode in (("relative", "", 0o644), ("/tmp/a", "", 0o1000), ("/tmp/a", b"x" * 67_108_865, 0o644)):
+                with self.subTest(path=path, mode=mode), self.assertRaises(InvalidArgumentError):
+                    self.client.write_file("sbx_a", path, content, mode=mode)
+            self.assertEqual(self.mock.requests, [])
+
+    def test_read_file(self) -> None:
+        """The content comes back whole, and no temporary file is left."""
+        self.mock.run_command = self._run_in_shell
+        with tempfile.TemporaryDirectory() as tmp:
+            handle = SandboxHandle(self.client, Sandbox("sbx_a", "running"))
+            for label, content in (("empty", b""), ("one part", b"\x00\xff\n"), ("it's $(large)", random.Random(1).randbytes(70_001))):
+                with self.subTest(label):
+                    self.mock.requests.clear()
+                    remote = Path(tmp) / label
+                    remote.write_bytes(content)
+
+                    self.assertEqual(handle.read_file(str(remote)), content)
+
+                    self.assertEqual(self._read_leftovers(), [])
+
+    def test_download_file(self) -> None:
+        """The file arrives with its permission bits, in place of the one that was there, a link included."""
+        self.mock.run_command = self._run_in_shell
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "remote"
+            remote.write_bytes(b"content")
+            remote.chmod(0o750)
+            there = Path(tmp) / "there"
+            there.write_bytes(b"before")
+            link = Path(tmp) / "link"
+            link.symlink_to(there)
+            handle = SandboxHandle(self.client, Sandbox("sbx_a", "running"))
+            for label, local, written in (("new", Path(tmp) / "missing" / "local", None), ("link", link, there)):
+                with self.subTest(label):
+                    handle.download(str(remote), local)
+
+                    self.assertEqual((written or local).read_bytes(), b"content")
+                    self.assertEqual(stat.S_IMODE((written or local).stat().st_mode), 0o750)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual([path.name for path in Path(tmp).rglob(".clona-*")], [])
+
+    def test_download_interrupted(self) -> None:
+        """An interrupt just after the file has its place comes out as it is, and leaves nothing beside the file."""
+        replace = os.replace
+
+        def replace_and_interrupt(source: str, target: Path) -> None:
+            replace(source, target)
+            raise KeyboardInterrupt
+
+        self.mock.run_command = self._run_in_shell
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "remote"
+            remote.write_bytes(b"content")
+            local = Path(tmp) / "folder" / "local"
+            with mock.patch("clona._local_files.os.replace", replace_and_interrupt), self.assertRaises(KeyboardInterrupt):
+                self.client.download_file("sbx_a", str(remote), local)
+
+            self.assertEqual(local.read_bytes(), b"content")
+            self.assertEqual(list(local.parent.iterdir()), [local])
+
+    def _read_leftovers(self) -> list[str]:
+        """The temporary files that the reads sent so far left in ``/tmp``."""
+        commands = [r.body["command"] for r in self.mock.requests if r.path.endswith("/exec")]
+        prefixes = {found for command in commands for found in re.findall(r"/tmp/\.clona-cp-dl\.[0-9a-f]{32}", command)}
+        self.assertEqual(len(prefixes), 1)
+        return glob.glob(f"{prefixes.pop()}*")
+
+    def test_read_command_form(self) -> None:
+        """The content is printed by one form of command alone, the one whose output the history of a sandbox leaves out."""
+        form = re.compile(r"dd if='/tmp/\.clona-[A-Za-z0-9.-]+' bs=[0-9]+ skip=[0-9]+ count=1 2>/dev/null")
+        printed: list[tuple[str, str]] = []
+
+        def run_command(command: str) -> dict[str, Any]:
+            result = self._run_in_shell(command)
+            printed.append((command, result["stdout"]))
+            return result
+
+        self.mock.run_command = run_command
+        with tempfile.NamedTemporaryFile() as remote:
+            remote.write(b"secret" * 1_000)
+            remote.flush()
+            self.client.read_file("sbx_a", remote.name)
+
+        parts = [output for command, output in printed if form.fullmatch(command)]
+        others = "".join(output for command, output in printed if not form.fullmatch(command))
+        self.assertEqual(len(parts), 3)
+        self.assertLess(max(len(part) for part in parts), 4_096)
+        self.assertRegex(others, r"\A[0-9a-f]{64}  -\n6000\n[0-9]+\n600\n[A-Za-z0-9]{6}\n\Z")
+
+    def test_read_lost_answer(self) -> None:
+        """The first command, sent again after a lost answer, has files of its own: the first run may still go on."""
+        copies: list[list[str]] = []
+
+        def run_command(command: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+            if command.startswith("dd "):
+                copies.append(self._read_leftovers())
+            result = self._run_in_shell(command)
+            is_first = len(self.mock.requests) == 1
+            return (503, {"code": "unavailable", "message": "no", "retryable": True}) if is_first else result
+
+        self.mock.run_command = run_command
+        with tempfile.NamedTemporaryFile() as remote, mock.patch.object(clona.client, "time", wraps=time) as clock:
+            clock.sleep.return_value = None
+            remote.write(b"content")
+            remote.flush()
+            self.assertEqual(self.client.read_file("sbx_a", remote.name), b"content")
+
+        self.assertEqual([len(files) for files in copies], [2])
+        self.assertEqual(self._read_leftovers(), [])
+
+    def test_read_retries(self) -> None:
+        """A part that fails for a reason that can pass is read again, four times at most."""
+        for label, failures, error in (("passes", 4, None), ("goes on", 9, UnavailableError)):
+            with self.subTest(label), tempfile.NamedTemporaryFile() as remote, mock.patch.object(clona.client, "time", wraps=time) as clock:
+                clock.sleep.return_value = None
+                remote.write(b"content")
+                remote.flush()
+                tries = []
+
+                def run_command(command: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+                    if command.startswith("dd "):
+                        tries.append(command)
+                        if len(tries) <= failures:
+                            return 503, {"code": "unavailable", "message": "no", "retryable": True}
+                    return self._run_in_shell(command)
+
+                self.mock.requests.clear()
+                self.mock.run_command = run_command
+                if error is None:
+                    self.assertEqual(self.client.read_file("sbx_a", remote.name), b"content")
+                else:
+                    with self.assertRaises(error):
+                        self.client.read_file("sbx_a", remote.name)
+
+                self.assertEqual(len(tries), 5)
+                self.assertEqual(self._read_leftovers(), [])
+
+    def test_read_failed(self) -> None:
+        """A file that is missing, too large or that arrives changed raises, and nothing is written on this side."""
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "remote"
+            remote.write_bytes(b"content")
+            large = Path(tmp) / "large"
+            with large.open("wb") as file:
+                file.truncate(8_388_609)
+
+            def lose_part(command: str) -> dict[str, Any]:
+                return {"stdout": "Y29u"} if command.startswith("dd ") else self._run_in_shell(command)
+
+            def lack_base64(command: str) -> dict[str, Any]:
+                return self._run_in_shell(f"base64() {{ echo 'base64: not found' >&2; return 127; }}; {command}")
+
+            for label, run_command, path, error, said in (
+                ("missing", self._run_in_shell, Path(tmp) / "none", ClonaError, "no file has this path"),
+                ("folder", self._run_in_shell, Path(tmp), ClonaError, "no file has this path"),
+                ("part cut", lose_part, remote, ClonaError, "differs"),
+                ("no base64", lack_base64, remote, ClonaError, "exit 127.*base64: not found"),
+                ("no answer", lambda command: {}, remote, ClonaError, "did not describe"),
+                ("too large", self._run_in_shell, large, InvalidArgumentError, "over 8388608 bytes"),
+            ):
+                with self.subTest(label):
+                    self.mock.requests.clear()
+                    self.mock.run_command = run_command
+                    local = Path(tmp) / "local"
+
+                    with self.assertRaisesRegex(error, said) as raised:
+                        self.client.download_file("sbx_a", str(path), local)
+
+                    if error is ClonaError:
+                        self.assertEqual(raised.exception.code, "download_failed")
+                    self.assertFalse(local.exists())
+                    self.assertEqual(self._read_leftovers(), [])
+
+        self.mock.requests.clear()
+        for path in ("relative", "/proc/self/mem"):
+            with self.subTest(path=path), self.assertRaises(InvalidArgumentError):
+                self.client.read_file("sbx_a", path)
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(InvalidArgumentError, "is a folder"):
+            self.client.download_file("sbx_a", "/workspace/file", folder)
+        self.assertEqual(self.mock.requests, [])
+
+    def test_max_lifetime(self) -> None:
+        """Each call that starts sandboxes sends the lifetime given, and refuses one out of bounds with nothing sent."""
+        operations: tuple[tuple[str, Any], ...] = (
+            ("create", lambda **kw: self.client.create_sandbox("ubuntu", **kw)),
+            ("context manager", lambda **kw: self.client.sandbox("ubuntu", **kw)),
+            ("restore", lambda **kw: self.client.restore_sandbox("snp_01TESTSNAP0000000000000000", **kw)),
+            ("fork", lambda **kw: self.client.fork_sandbox("sbx_a", **kw)),
+            ("handle fork", lambda **kw: SandboxHandle(self.client, Sandbox("sbx_a", "running")).fork(**kw)),
+            ("stack fork", lambda **kw: self.client.fork_stack("checkout-main", "checkout-pr-44", **kw)),
+        )
+        for label, call in operations:
+            with self.subTest(operation=label):
+                for given in (60, 2_592_000):
+                    call(max_lifetime_secs=given)
+                    self.assertEqual(self.mock.requests[-1].body["max_lifetime_secs"], given)
+
+                call()
+                self.assertNotIn("max_lifetime_secs", self.mock.requests[-1].body)
+
+                self.mock.requests.clear()
+                for refused in (59, 2_592_001, True, "600"):
+                    with self.assertRaises(InvalidArgumentError):
+                        call(max_lifetime_secs=refused)
+                self.assertEqual(self.mock.requests, [])
+
+    def test_restore_name(self) -> None:
+        for name, sent in (("warm copy", {"name": "warm copy"}), (None, {})):
+            with self.subTest(name=name):
+                self.client.restore_sandbox("snp_01TESTSNAP0000000000000000", name=name)
+                self.assertEqual({k: v for k, v in self.mock.requests[-1].body.items() if k == "name"}, sent)
 
     def test_exec_result_flags(self) -> None:
         """Each flag of an exec answer sets its own field, and an answer without it leaves the field false."""

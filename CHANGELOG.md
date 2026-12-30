@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- `clona.run(command)` runs one command in a new sandbox, and `clona.sandbox()` gives a sandbox for a `with` block. Both need only an API key: the
+  image is `ci-runner` and the API chooses the size. A sandbox of `clona.sandbox()` is destroyed after a day at most, unless you give another time.
+- `AsyncClonaClient` has the methods of `ClonaClient` for asyncio, and `clona.async_run` and `clona.async_sandbox` are the two shortcuts. They need
+  `httpx`: `pip install 'clona[async]'`. The rest of the package still has no dependency.
+- `check=True` on `exec` and `exec_sandbox` raises `CommandFailedError` when the command fails, with its exit code and the end of its output.
+  `has_failed` on the result of a command says the same without an error.
+- `write_file` and `read_file` take a text or bytes to a file of a running sandbox and back. `upload_file` and `download_file`, `upload` and
+  `download` on the sandbox of a `with` block, copy a file of your machine, with its permission bits. A file sent has at most 64 MiB, one read 8 MiB.
+  `timeout_secs` on each of them is how long the whole copy may take. `TimeoutError` is raised when the time is over.
+- `ClonaError.is_sandbox_not_created` says whether a create, a restore or a fork that failed made no sandbox, for certain.
+- `Sandbox.expires_at_secs` is the time at which a sandbox with a maximum lifetime is destroyed.
+- `client.key_source` names the place where the API key was found, and `client` on the sandbox of a `with` block is its client.
+- `create_sandbox`, `sandbox`, `restore_sandbox` and `fork_sandbox` take `max_lifetime_secs`, after which the sandbox is destroyed, and `restore_sandbox` takes a `name`.
+- `ClonaError.is_transient` says whether the same request may pass later: a `retryable` error, a 429, or a 5xx other than 501.
+- A connection that waits for an answer sends a TCP keepalive every 15 s, so that a NAT or a firewall does not close it during a long command.
+
+### Changed
+
+- `fork_stack` and `forked_stack` refuse a `max_lifetime_secs` outside 60 to 2592000 before they send it.
+- A command that fails because its sandbox reached its maximum lifetime raises `ConflictError` with the code `max_lifetime_exceeded`,
+  which is the SDK's own.
+- The client refuses an API key that holds a blank or a line break.
+- When the end of a `with` block cannot destroy its sandbox or its stack, the error that it raises has a note (`__notes__`) that names it.
+- The boot of a stack reads the state of a service again after an error that may pass, until its own time limit, and ends at once for a service
+  that is suspended.
+
 ## 0.3.0
 
 The first version on PyPI: `pip install clona`.

@@ -1,5 +1,12 @@
 """Zero-dependency Python SDK for the Clona API."""
 
+from clona._shortcuts import async_run, async_sandbox, run, sandbox
+from clona.async_client import AsyncClonaClient
+from clona.async_handles import (
+    AsyncManagedStackHandle,
+    AsyncSandboxHandle,
+    AsyncStackHandle,
+)
 from clona.client import (
     DEFAULT_ENDPOINT,
     DEFAULT_EXEC_TIMEOUT_SECS,
@@ -18,6 +25,7 @@ from clona.client import (
 )
 from clona.errors import (
     ClonaError,
+    CommandFailedError,
     ConflictError,
     InternalError,
     InvalidArgumentError,
@@ -88,10 +96,15 @@ __all__ = [
     "MIN_AUTO_STOP_TTL_SECS",
     "MIN_EXEC_TIMEOUT_SECS",
     "TRACEPARENT_HEADER",
+    "AsyncClonaClient",
+    "AsyncManagedStackHandle",
+    "AsyncSandboxHandle",
+    "AsyncStackHandle",
     "AutoResizePolicy",
     "CanonicalCpuArch",
     "ClonaClient",
     "ClonaError",
+    "CommandFailedError",
     "ConflictError",
     "CpuArch",
     "Envelope",
@@ -138,10 +151,14 @@ __all__ = [
     "UnauthenticatedError",
     "UnavailableError",
     "WireError",
+    "async_run",
+    "async_sandbox",
     "error_from_wire",
     "generate_traceparent",
     "load_stack_config",
     "normalize_cpu_arch",
     "parse_stack_config",
+    "run",
+    "sandbox",
     "sandbox_ref",
 ]

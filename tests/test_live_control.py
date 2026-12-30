@@ -10,10 +10,15 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+TESTS = Path(__file__).resolve().parent
 SDK_SRC = Path(__file__).resolve().parents[1] / "src"
-if str(SDK_SRC) not in sys.path:
-    sys.path.insert(0, str(SDK_SRC))
+for folder in (TESTS, SDK_SRC):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+
+from live_shortcuts import LiveAsyncShortcuts, LiveShortcuts  # noqa: E402
 
 from clona import (  # noqa: E402
     DEFAULT_ENDPOINT,
@@ -134,6 +139,26 @@ class TestLiveApi(unittest.TestCase):
                 raise RuntimeError("expected test failure")
         assert leaked_id is not None
         self.assertEqual(client.get_sandbox(leaked_id).status, "terminated")
+
+    def test_live_shortcuts(self) -> None:
+        """The checks of ``live_shortcuts.py`` all hold, with the README of this folder."""
+        self._play_shortcuts(LiveShortcuts, "clona.run, clona.sandbox and the copies of files did not all run")
+
+    def test_live_async_shortcuts(self) -> None:
+        """Those for asyncio hold too."""
+        self._play_shortcuts(LiveAsyncShortcuts, "clona.async_run, clona.async_sandbox and the cancelled calls did not all run")
+
+    def _play_shortcuts(self, shortcuts_type: type[LiveShortcuts | LiveAsyncShortcuts], left_out: str) -> None:
+        readme = (SDK_SRC.parent / "README.md").read_text(encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CLONA_API_KEY": self.api_key, "CLONA_ENDPOINT": self.endpoint}):
+            shortcuts = shortcuts_type(readme)
+            try:
+                failed = shortcuts.play()
+            except UnavailableError as error:
+                if not error.is_sandbox_not_created:
+                    raise
+                self.skipTest(f"the API has no sandbox capacity: {left_out}")
+        self.assertEqual(failed, [])
 
     def test_live_auto_stop(self) -> None:
         """A sandbox's auto-stop TTL is set on create, extended, turned off, and kept across a stop and a resume."""

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING
@@ -41,6 +41,11 @@ class SandboxHandle:
         self._destroyed = False
 
     @property
+    def client(self) -> ClonaClient:
+        """The client that this sandbox is used with, for the calls that it does not have."""
+        return self._client
+
+    @property
     def sandbox(self) -> Sandbox:
         return self._sandbox
 
@@ -75,15 +80,38 @@ class SandboxHandle:
         timeout_secs: int | None = None,
         detach: bool = False,
         log_file: str | None = None,
+        check: bool = False,
     ) -> ExecResult:
-        """Executes ``command`` inside this sandbox."""
+        """Executes ``command`` inside this sandbox; see :meth:`ClonaClient.exec_sandbox`.
+
+        ``check=True`` raises ``CommandFailedError`` unless the command succeeds.
+        """
         return self._client.exec_sandbox(
             self._sandbox.sandbox_id,
             command,
             timeout_secs=timeout_secs,
             detach=detach,
             log_file=log_file,
+            check=check,
         )
+
+    def upload(self, local_path: str | Path, remote_path: str, *, timeout_secs: float | None = None) -> None:
+        """Copies the file ``local_path`` into this sandbox as ``remote_path``: see :meth:`ClonaClient.upload_file`."""
+        self._client.upload_file(self._sandbox.sandbox_id, local_path, remote_path, timeout_secs=timeout_secs)
+
+    def download(self, remote_path: str, local_path: str | Path, *, timeout_secs: float | None = None) -> None:
+        """Copies the file ``remote_path`` of this sandbox to ``local_path``: see :meth:`ClonaClient.download_file`."""
+        self._client.download_file(self._sandbox.sandbox_id, remote_path, local_path, timeout_secs=timeout_secs)
+
+    def write_file(
+        self, path: str, content: str | bytes, *, mode: int = 0o644, timeout_secs: float | None = None
+    ) -> None:
+        """Writes ``content`` to the file ``path`` of this sandbox: see :meth:`ClonaClient.write_file`."""
+        self._client.write_file(self._sandbox.sandbox_id, path, content, mode=mode, timeout_secs=timeout_secs)
+
+    def read_file(self, path: str, *, timeout_secs: float | None = None) -> bytes:
+        """The content of the file ``path`` of this sandbox: see :meth:`ClonaClient.read_file`."""
+        return self._client.read_file(self._sandbox.sandbox_id, path, timeout_secs=timeout_secs)
 
     def ps(
         self,
@@ -135,6 +163,7 @@ class SandboxHandle:
         count: int | None = None,
         extra_hosts: Mapping[str, str] | None = None,
         labels: Mapping[str, str] | None = None,
+        max_lifetime_secs: int | None = None,
         auto_stop_ttl_secs: int | None = None,
         no_auto_stop: bool = False,
     ) -> ForkResult:
@@ -145,6 +174,7 @@ class SandboxHandle:
             count=count,
             extra_hosts=extra_hosts,
             labels=labels,
+            max_lifetime_secs=max_lifetime_secs,
             auto_stop_ttl_secs=auto_stop_ttl_secs,
             no_auto_stop=no_auto_stop,
         )
@@ -203,11 +233,7 @@ class SandboxHandle:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        try:
-            self.destroy()
-        except Exception:
-            if exc_type is None:
-                raise
+        _end_block(self.destroy, f"Sandbox {self.sandbox_id}", "destroy_sandbox", exc_val)
 
 
 class ManagedStackHandle:
@@ -249,8 +275,9 @@ class ManagedStackHandle:
         timeout_secs: int | None = None,
         detach: bool = False,
         log_file: str | None = None,
+        check: bool = False,
     ) -> ExecResult:
-        """Executes ``command`` inside ``service``."""
+        """Executes ``command`` inside ``service``; ``check=True`` raises ``CommandFailedError`` unless it succeeds."""
         sbx = self.sandbox(service)
         return self._client.exec_sandbox(
             sbx.sandbox_id,
@@ -258,6 +285,7 @@ class ManagedStackHandle:
             timeout_secs=timeout_secs,
             detach=detach,
             log_file=log_file,
+            check=check,
         )
 
     def ps(
@@ -309,11 +337,7 @@ class ManagedStackHandle:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        try:
-            self.destroy()
-        except Exception:
-            if exc_type is None:
-                raise
+        _end_block(self.destroy, f"Stack {self.stack}", "destroy_stack", exc_val)
 
 
 class StackHandle:
@@ -345,7 +369,7 @@ class StackHandle:
 
     def service_host(self, service: str) -> str:
         """Returns the private internal DNS hostname ``<service>.<stack>.internal``."""
-        return f"{service}.{self.stack}.internal"
+        return self._fork_result.service_host(service)
 
     def snapshot(self, *, label: str | None = None) -> StackSnapshot:
         """Snapshots every active service in this stack."""
@@ -374,8 +398,24 @@ class StackHandle:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        try:
-            self.destroy()
-        except Exception:
-            if exc_type is None:
-                raise
+        _end_block(self.destroy, f"Stack {self.stack}", "destroy_stack", exc_val)
+
+
+def leftover_note(what: str, method: str, error: Exception) -> str:
+    """Says that ``error`` left ``what``, which ``method`` of the client destroys."""
+    return f"{what} was not destroyed ({error}): destroy it with `{method}()`."
+
+
+def _end_block(destroy: Callable[[], object], what: str, method: str, block_error: BaseException | None) -> None:
+    """Ends a block with ``destroy``. An error that leaves ``what`` says so in a note.
+
+    ``block_error``, which ended the block, is raised in place of that error, and gets its note.
+    """
+    try:
+        destroy()
+    except Exception as error:
+        note = leftover_note(what, method, error)
+        if block_error is None:
+            error.add_note(note)
+            raise
+        block_error.add_note(note)

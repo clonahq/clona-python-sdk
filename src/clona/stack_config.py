@@ -17,6 +17,7 @@ from clona.models import (
     ExecResult,
     Sandbox,
     check_cpu_features,
+    internal_host,
     normalize_cpu_arch,
     normalize_vm_size,
 )
@@ -242,7 +243,7 @@ class StackUpResult:
 
     def service_host(self, service: str) -> str:
         """Returns the private DNS hostname ``<service>.<stack>.internal``."""
-        return f"{service}.{self.stack}.internal"
+        return internal_host(service, self.stack)
 
     def get_service(self, service: str) -> StackServiceInstance:
         """Returns the booted instance for ``service`` or raises ``KeyError``."""
@@ -397,7 +398,7 @@ class StackConfig:
                         ResolvedServiceSpec(
                             name=inst_name,
                             template_service=svc_name,
-                            dns_host=f"{inst_name}.{effective_stack}.internal",
+                            dns_host=internal_host(inst_name, effective_stack),
                             image=effective_image,
                             size=effective_size,
                             snapshot=spec.snapshot,
@@ -464,7 +465,7 @@ def _interpolate_template_string(
                     f"unknown service {target!r} referenced in {context} (${{{token}}})",
                     code="invalid_argument",
                 )
-            return f"{target}.{stack_name}.internal"
+            return internal_host(target, stack_name)
         return match.group(0)
 
     return _TEMPLATE_VAR_RE.sub(replace, raw)
