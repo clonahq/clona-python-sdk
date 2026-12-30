@@ -124,6 +124,16 @@ def _parse_optional_str(raw: Any, field_name: str) -> str | None:
     return raw.strip()
 
 
+def _parse_optional_snapshot_id(raw: Any, field_name: str) -> str | None:
+    parsed = _parse_optional_str(raw, field_name)
+    if parsed is None or parsed.startswith("snp_"):
+        return parsed
+    raise InvalidArgumentError(
+        f"{field_name} must be a snapshot ID (snp_...): the SDK does not look up a snapshot's name",
+        code="invalid_argument",
+    )
+
+
 def _parse_optional_vm_size(raw: Any, field_name: str) -> str | None:
     parsed = _parse_optional_str(raw, field_name)
     if parsed is None:
@@ -562,7 +572,7 @@ def parse_stack_config(toml_text: str) -> StackConfig:
             name=svc_name,
             image=_parse_optional_str(raw_svc_cfg.get("image"), f"services.{svc_name}.image"),
             size=_parse_optional_vm_size(raw_svc_cfg.get("size"), f"services.{svc_name}.size"),
-            snapshot=_parse_optional_str(
+            snapshot=_parse_optional_snapshot_id(
                 raw_svc_cfg.get("snapshot"),
                 f"services.{svc_name}.snapshot",
             ),

@@ -653,7 +653,12 @@ class _MockControlServer:
                     }
                     answer: dict[str, Any] = {"pools": [pool]}
                     if parse_qs(parsed.query).get("repo") == ["acme/blocked"]:
-                        answer["pools"].append({**pool, "pool_name": "net"})
+                        answer["pools"] += [
+                            {**pool, "pool_name": "net"},
+                            {**pool, "pool_name": "idle", "jobs_waiting": 0},
+                            {**pool, "pool_name": "full", "jobs_waiting": 2, "waiting_reason": "slots_full"},
+                            {**pool, "pool_name": "later", "jobs_waiting": 1, "waiting_reason": "a_later_reason"},
+                        ]
                         answer["not_starting_reasons"] = {"net": "The VPC no longer exists."}
                     self._send_envelope(200, answer)
                     return
@@ -676,7 +681,7 @@ class _MockControlServer:
                     )
                     return
 
-                if method == "POST" and path.startswith("/v1/runner-pools/") and path.endswith("/warm-snapshot"):
+                if method in ("POST", "DELETE") and path.startswith("/v1/runner-pools/") and path.endswith("/warm-snapshot"):
                     pool_name = path.split("/")[3]
                     self._send_envelope(
                         200,
@@ -687,7 +692,7 @@ class _MockControlServer:
                                 "repo": "acme/my-app",
                                 "labels": ["self-hosted"],
                                 "image": "ubuntu",
-                                "snapshot_id": decoded["snapshot_id"],
+                                "snapshot_id": decoded["snapshot_id"] if method == "POST" else None,
                                 "max_concurrency": 4,
                             }
                         },
@@ -1019,8 +1024,13 @@ class TestClonaClientUnit(unittest.TestCase):
         self.assertEqual(listed_pools[0].size, "m-hc")
         self.assertIsNone(listed_pools[0].not_starting_reason)
         blocked = self.client.list_runner_pools(repo="acme/blocked")
-        reasons = {pool.pool_name: pool.not_starting_reason for pool in blocked}
-        self.assertEqual(reasons, {"ci-runner": None, "net": "The VPC no longer exists."})
+        reasons = {pool.pool_name: pool.not_starting_reason for pool in blocked if pool.not_starting_reason}
+        self.assertEqual(reasons, {"net": "The VPC no longer exists."})
+        waits = {pool.pool_name: (pool.jobs_waiting, pool.waiting_reason) for pool in blocked}
+        self.assertEqual(
+            waits,
+            {"ci-runner": (None, None), "net": (None, None), "idle": (0, None), "full": (2, "slots_full"), "later": (1, "a_later_reason")},
+        )
         pool = self.client.create_runner_pool(
             "ci-pool",
             "acme/my-app",
@@ -1039,6 +1049,8 @@ class TestClonaClientUnit(unittest.TestCase):
         self.assertNotIn("memory_mib", pool_req.body)
         pinned = self.client.set_runner_pool_warm_snapshot("ci-pool", snap.snapshot_id)
         self.assertEqual(pinned.snapshot_id, snap.snapshot_id)
+        cleared = self.client.clear_runner_pool_warm_snapshot("ci-pool")
+        self.assertEqual((cleared.pool_name, cleared.snapshot_id), ("ci-pool", None))
         self.assertTrue(self.client.delete_runner_pool("ci-pool"))
 
         # MCP

@@ -10,7 +10,7 @@ Built exclusively on the Python standard library (`urllib.request`, `dataclasses
 ## Installation
 
 ```bash
-pip install "git+https://github.com/clonahq/clona-python-sdk"
+pip install clona
 ```
 
 ## Quick Start
@@ -54,7 +54,7 @@ with client.stack_from_toml("clona.toml", name="preview-42") as stack:
 
 The sandbox or the stack of a `with` block is destroyed when the block ends, even on an exception. If your process is killed, it keeps running until you destroy it or its own time limit is reached, if it has one. An auto-stop does not destroy a sandbox: it becomes a snapshot that you can resume.
 
-`stack_up` and `stack_from_toml` take fewer keys of `clona.toml` than `clona stack up`: they refuse `labels`, `vpc`, `ssh_keys`, `volumes` and `dns_filter`, and name the key.
+`stack_up` and `stack_from_toml` take fewer keys of `clona.toml` than `clona stack up`: they refuse `labels`, `vpc`, `ssh_keys`, `volumes` and `dns_filter`, and name the key. A service's `snapshot` is an ID (`snp_...`), not a name.
 
 ## Usage Notes
 

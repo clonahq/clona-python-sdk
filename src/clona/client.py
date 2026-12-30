@@ -1368,7 +1368,7 @@ class ClonaClient:
     # ------------------------------------------------------------------
 
     def list_runner_pools(self, *, repo: str | None = None) -> list[RunnerPool]:
-        """Lists your GitHub Actions JIT runner pools."""
+        """Lists your GitHub Actions JIT runner pools, with the jobs that wait for a runner of each."""
         path = "/v1/runner-pools"
         if repo is not None:
             query = urllib.parse.urlencode({"repo": repo})
@@ -1418,6 +1418,15 @@ class ClonaClient:
             f"/v1/runner-pools/{quoted}/warm-snapshot",
             {"snapshot_id": snapshot_id},
         )
+        inner = data.get("pool")
+        if not isinstance(inner, Mapping):
+            raise TransportError("missing pool object", code="transport")
+        return RunnerPool.from_dict(inner)
+
+    def clear_runner_pool_warm_snapshot(self, pool_name: str) -> RunnerPool:
+        """Takes the warm runner snapshot off a runner pool: its next runners start cold."""
+        quoted = urllib.parse.quote(pool_name, safe="")
+        data = self._envelope_request("DELETE", f"/v1/runner-pools/{quoted}/warm-snapshot", None)
         inner = data.get("pool")
         if not isinstance(inner, Mapping):
             raise TransportError("missing pool object", code="transport")

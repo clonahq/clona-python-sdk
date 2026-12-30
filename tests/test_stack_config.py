@@ -879,6 +879,11 @@ command = "echo 'joined https://${dns.lead-node}:6443 in ${stack}'"
                 "services.api.name is not supported",
             ),
             (
+                "snapshot_name",
+                '[stack]\nname = "app-dev"\n[services.api]\nsnapshot = "app-ready"\n',
+                "services.api.snapshot must be a snapshot ID",
+            ),
+            (
                 "dns_filter_table",
                 '[dns_filter]\nenabled = true\n[stack]\nname = "app-dev"\n[services.api]\n',
                 "[dns_filter] is not supported",

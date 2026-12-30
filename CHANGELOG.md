@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+The first version on PyPI: `pip install clona`.
+
+### Breaking change
+
+- `parse_stack_config`, `load_stack_config` and `stack_from_toml` refuse a `snapshot` that is not an ID (`snp_...`).
+
+### Added
+
+- `list_runner_pools` gives `jobs_waiting`, how many GitHub jobs wait for a runner of the pool, and `waiting_reason`, why the oldest one waits.
+- `clear_runner_pool_warm_snapshot` takes the warm snapshot off a runner pool.
+
 ## 0.2.0
 
 **Two changes can stop code that runs today:**

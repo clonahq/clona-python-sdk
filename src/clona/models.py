@@ -794,6 +794,10 @@ class RunnerPool:
     memory_mib: int | None = None
     #: From ``list_runner_pools``: why the pool can start no runner from its snapshot.
     not_starting_reason: str | None = None
+    #: From ``list_runner_pools``: how many GitHub jobs wait for a runner of the pool, None when it is not known.
+    jobs_waiting: int | None = None
+    #: From ``list_runner_pools``: why the oldest of them waits, such as ``slots_full``.
+    waiting_reason: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RunnerPool:
@@ -809,6 +813,8 @@ class RunnerPool:
             vcpus=_optional_int(data, "vcpus"),
             memory_mib=_optional_int(data, "memory_mib"),
             not_starting_reason=_optional_str(data, "not_starting_reason"),
+            jobs_waiting=_optional_int(data, "jobs_waiting"),
+            waiting_reason=_optional_str(data, "waiting_reason"),
         )
 
     @classmethod
